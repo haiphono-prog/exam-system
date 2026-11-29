@@ -635,7 +635,6 @@ window.set_ans = function(btn, val, idx) {
         let is_match = false;
         if (is_letter_ans) {
             if (letter_ans === ['a','b','c','d'][opt_index]) is_match = true;
-            else if (new RegExp("^" + letter_ans + "[\\.\\)]", "i").test(b_val.trim())) is_match = true;
         } else {
             if (make_clean(b_val) === correct_ans && make_clean(b_val) !== "") is_match = true; 
         }
@@ -1287,11 +1286,12 @@ function redo_entire_quiz() {
     let overlay = document.getElementById('glass_result_overlay');
     if (overlay) overlay.remove();
     
-    if (window.session_original_questions) {
-        questions = [...window.session_original_questions];
-    }
+    let baseList = window.session_original_questions ? [...window.session_original_questions] : [...questions];
+    questions = baseList
+        .map(q => (typeof window.shuffle_mcq_options_safe === 'function' ? window.shuffle_mcq_options_safe(q) : { ...q }))
+        .sort(() => Math.random() - 0.5);
     
-    questions.forEach(q => { delete q.done; delete q.ans_user; });
+    questions.forEach(q => { delete q.done; delete q.ans_user; delete q.is_correct; });
     let pbar = document.getElementById('p_bar'); if (pbar) pbar.style.width = '0%';
     
     if (typeof render_quiz === 'function') render_quiz(); else window.render_quiz();
@@ -1304,19 +1304,12 @@ function redo_wrong_questions() {
     if (overlay) overlay.remove();
     
     let baseQuestions = window.session_original_questions || questions;
+    let wrongQs = baseQuestions.filter(q => q.is_correct === false);
     
-    let wrongQs = baseQuestions.filter(q => {
-        let user_ans = (q.ans_user || "").toString().trim().toLowerCase();
-        let correct_ans = (q.a || "").toString().trim().toLowerCase();
-        if (q.type === 'single' || q.type === 'true_false' || q.type === 'mcq' || q.type === 'tf' || q.type === 'đúng sai') { 
-            return user_ans !== correct_ans; 
-        } else { 
-            return !check_fill_correct(q); 
-        }
-    });
-    
-    questions = [...wrongQs];
-    questions.forEach(q => { delete q.done; delete q.ans_user; });
+    questions = wrongQs
+        .map(q => (typeof window.shuffle_mcq_options_safe === 'function' ? window.shuffle_mcq_options_safe(q) : { ...q }))
+        .sort(() => Math.random() - 0.5);
+    questions.forEach(q => { delete q.done; delete q.ans_user; delete q.is_correct; });
     let pbar = document.getElementById('p_bar'); if (pbar) pbar.style.width = '0%';
     
     if (typeof render_quiz === 'function') render_quiz(); else window.render_quiz();

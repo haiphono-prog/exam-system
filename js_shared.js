@@ -732,7 +732,9 @@ window.process_preload_queue = async function() {
     try {
         const res = await window.fetch_all_questions(key);
         if (res && res.data) {
-            window.full_data[key] = res.data;
+            window.full_data[key] = key.includes('phanxa')
+                ? res.data
+                : (typeof window.map_supabase_questions === 'function' ? window.map_supabase_questions(res.data) : res.data);
         }
     } catch (err) {
         console.error("Lỗi preload dữ liệu môn:", key, err);
@@ -1716,20 +1718,84 @@ window.quick_start_lesson = function(subjectKey, lessonId) {
                 newQ.q = q.q || q.question || q[2] || "";
                 newQ.a = q.a || q.answer || q[4] || "";
 
-                // Tái tạo mảng opts để hiển thị 4 nút bấm (chỉ thêm vào nếu thực sự bị thiếu)
-                if (!newQ.opts || newQ.opts.length === 0) {
-                    let oA = q.optA || q.opts_A || q.opt_a || q[5] || q[4] || "";
-                    let oB = q.optB || q.opts_B || q.opt_b || q[6] || q[5] || "";
-                    let oC = q.optC || q.opts_C || q.opt_c || q[7] || q[6] || "";
-                    let oD = q.optD || q.opts_D || q.opt_d || q[8] || q[7] || "";
-                    
-                    let options = [oA, oB, oC, oD].filter(o => o !== null && o !== undefined && String(o).trim() !== "");
-                    if (options.length > 0) {
-                        newQ.opts = options;
-                    }
+                // Đảm bảo luôn có bản sao mảng opts độc lập (không làm thay đổi kho gốc window.full_data)
+                let options = (Array.isArray(q.opts) && q.opts.length > 0)
+                    ? q.opts.filter(o => o !== null && o !== undefined && String(o).trim() !== "")
+                    : [
+                        q.opta || q.optA || q.opts_A || q.opt_a || q[5] || "",
+                        q.optb || q.optB || q.opts_B || q.opt_b || q[6] || "",
+                        q.optc || q.optC || q.opts_C || q.opt_c || q[7] || "",
+                        q.optd || q.optD || q.opts_D || q.opt_d || q[8] || ""
+                    ].filter(o => o !== null && o !== undefined && String(o).trim() !== "");
+
+                if (options.length > 0) {
+                    newQ.opts = [...options];
                 }
-                
-                return newQ;
+
+                // Khai báo 1 lần hàm trộn phương án dùng chung (cho cả Quiz lúc mở & lúc Làm lại)
+                if (typeof window.shuffle_mcq_options_safe !== 'function') {
+                    window.shuffle_mcq_options_safe = function(item) {
+                        let qCopy = Array.isArray(item) ? [...item] : { ...item };
+                        let qType = String(qCopy.type || 'single').toLowerCase().trim();
+                        let isMcq = (qType === '' || qType === 'single' || qType === 'mcq' || qType === 'quiz');
+                        if (!isMcq || !Array.isArray(qCopy.opts) || qCopy.opts.length < 2) return qCopy;
+
+                        const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
+                        const makeClean = (str) => String(str || '')
+                            .replace(/^[A-D][\.\)]\s*/i, '')
+                            .replace(/\{\{(.*?)::.*?::.*?\}\}/g, '$1')
+                            .replace(/<[^>]*>/g, '')
+                            .toLowerCase()
+                            .normalize('NFC')
+                            .replace(/\\/g, '')
+                            .replace(/\s+/g, '')
+                            .replace(/["“”]/g, '');
+
+                        let opts = [...qCopy.opts];
+
+                        // Không trộn nếu có đáp án phụ thuộc vị trí ("Cả A và B", "Tất cả đều đúng"...)
+                        let hasFixedRef = opts.some(o => /(cả\s+[a-d]|tất cả đều|tất cả các|các đáp án trên|các câu trên|[a-d]\s*[,và&]+\s*[a-d]\s*(đều\s*)?(đúng|sai))/i.test(String(o)));
+                        if (hasFixedRef) return qCopy;
+
+                        let rawAns = String(qCopy.a || qCopy.answer || '').trim();
+                        let upperAns = rawAns.toUpperCase();
+                        let isLetterAns = /^[A-D]$/i.test(rawAns) && letters.indexOf(upperAns) < opts.length;
+                        let correctIdx = isLetterAns
+                            ? letters.indexOf(upperAns)
+                            : opts.findIndex(o => makeClean(o) === makeClean(rawAns) && makeClean(o) !== '');
+
+                        if (correctIdx === -1) return qCopy;
+
+                        // Chỉ cắt tiền tố A./B./C./D. nếu TẤT CẢ phương án đều được đánh chữ cái tuần tự (tránh cắt tên vi khuẩn như B. cereus)
+                        let allHaveSeqPrefix = opts.every((o, i) => new RegExp('^' + letters[i] + '[\\.\\)]\\s*', 'i').test(String(o).trim()));
+                        let paired = opts.map((txt, i) => ({
+                            txt: allHaveSeqPrefix ? String(txt).trim().replace(/^[A-D][\.\)]\s*/i, '') : String(txt),
+                            isCorrect: i === correctIdx
+                        }));
+
+                        // Trộn Fisher-Yates chuẩn
+                        for (let i = paired.length - 1; i > 0; i--) {
+                            let j = Math.floor(Math.random() * (i + 1));
+                            [paired[i], paired[j]] = [paired[j], paired[i]];
+                        }
+
+                        let shuffledOpts = paired.map(p => p.txt);
+                        let newCorrectIdx = paired.findIndex(p => p.isCorrect);
+
+                        qCopy.opts = shuffledOpts;
+                        qCopy.opta = qCopy.optA = shuffledOpts[0] || '';
+                        qCopy.optb = qCopy.optB = shuffledOpts[1] || '';
+                        qCopy.optc = qCopy.optC = shuffledOpts[2] || '';
+                        qCopy.optd = qCopy.optD = shuffledOpts[3] || '';
+                        if (isLetterAns) {
+                            qCopy.a = letters[newCorrectIdx];
+                            qCopy.answer = letters[newCorrectIdx];
+                        }
+                        return qCopy;
+                    };
+                }
+
+                return window.shuffle_mcq_options_safe(newQ);
             });
 
             if(!isStoryLesson) window.questions = [...processedPool].sort(() => Math.random() - 0.5);
