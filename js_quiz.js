@@ -138,6 +138,9 @@ window.render_quiz = function() {
     if (typeof window.update_progress_bar === 'function') {
         window.update_progress_bar();
     }
+    if (typeof window.init_esport_features === 'function') {
+        window.init_esport_features();
+    }
     
     inject_dynamic_ui_styles(); 
 
@@ -679,7 +682,9 @@ window.set_ans = function(btn, val, idx) {
                 inventory += giftAdd; localStorage.setItem(invKey, inventory);
                 let colList = []; try { colList = JSON.parse(localStorage.getItem(colKey) || "[]"); } catch(e) {}
                 colList.push(itemDrop); localStorage.setItem(colKey, JSON.stringify(colList));
-                if (typeof google !== 'undefined') google.script.run.syncUserInventory(window.current_student_id, inventory, JSON.stringify(colList));
+                if (typeof window.sync_user_inventory === 'function') {
+                    window.sync_user_inventory(window.current_student_id, inventory, JSON.stringify(colList));
+                }
 
                 let invEl = document.getElementById('dashboard_inventory_count'); if (invEl) invEl.innerText = inventory;
                 let miniCountStr = document.getElementById('mini_inventory_count'); if (miniCountStr) miniCountStr.innerText = inventory;
@@ -1464,15 +1469,38 @@ window.send_result_to_server = async function(correct_count, total_count, forced
         let submitLabel = isForced ? `Đã thu bài: ${score10}đ` : `Đã nộp: ${score10}đ`;
         let examCode = window.proctoring_state.exam_code;
 
-        let payload = {
-            exam_code: examCode,
-            student_id: studentId,
-            score: score10,
-            is_submitted: true,
-            progress: 100,
-            client_status: submitLabel,
-            submitted_at: new Date().toISOString()
-        };
+        // Đóng gói đáp án sinh viên theo chỉ số câu gốc (_q_idx) để Server tự chấm
+        let answersMap = {};
+        let hasServerIdx = false;
+        if (Array.isArray(window.questions)) {
+            window.questions.forEach((q) => {
+                if (q && typeof q._q_idx === 'number') {
+                    hasServerIdx = true;
+                    if (q.ans_user !== undefined && q.ans_user !== null && q.ans_user !== '') {
+                        answersMap[String(q._q_idx)] = q.ans_user;
+                    }
+                }
+            });
+        }
+
+        let payload = hasServerIdx
+            ? {
+                exam_code: examCode,
+                student_id: studentId,
+                answers: answersMap,
+                is_forced: isForced,
+                use_rpc: true,
+                submitted_at: new Date().toISOString()
+            }
+            : {
+                exam_code: examCode,
+                student_id: studentId,
+                score: score10,
+                is_submitted: true,
+                progress: 100,
+                client_status: submitLabel,
+                submitted_at: new Date().toISOString()
+            };
 
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
         let successSync = false;
@@ -1481,42 +1509,52 @@ window.send_result_to_server = async function(correct_count, total_count, forced
         // 🌟 THỬ TỐI ĐA 3 LẦN LIÊN TIẾP (Chống rớt gói tin 4G chập chờn)
         for (let attempt = 1; attempt <= 3; attempt++) {
             try {
-                // Bước A: Tìm dòng hiện có bằng .ilike để bắt trúng cả mã IN HOA lẫn chữ thường!
-                const { data: existingRows, error: selErr } = await clientDb
-                    .from('exam_results')
-                    .select('student_id')
-                    .eq('exam_code', examCode)
-                    .ilike('student_id', studentId);
-
-                if (selErr) throw selErr;
-
-                if (existingRows && existingRows.length > 0) {
-                    // Cập nhật trực tiếp vào TẤT CẢ các dòng khớp mã SV đó (tránh tạo 2 dòng HOA/thường lệch nhau)
-                    const { error: updErr } = await clientDb
+                if (hasServerIdx) {
+                    // 🔒 CHẤM ĐIỂM & LƯU KẾT QUẢ TRỰC TIẾP TRÊN SERVER (CHỐNG SỬA ĐIỂM F12)
+                    const { data: rpcRes, error: rpcErr } = await clientDb.rpc('submit_and_grade_exam', {
+                        p_exam_code: examCode,
+                        p_student_id: studentId,
+                        p_answers: answersMap,
+                        p_is_forced: isForced
+                    });
+                    if (rpcErr) throw rpcErr;
+                    if (rpcRes && rpcRes.success === false) throw new Error(rpcRes.message || 'Server từ chối chấm bài');
+                } else {
+                    // Tương thích tạm cho đề chưa chuyển sang get_exam_paper_for_student
+                    const { data: existingRows, error: selErr } = await clientDb
                         .from('exam_results')
-                        .update({
-                            score: score10,
-                            is_submitted: true,
-                            progress: 100,
-                            client_status: submitLabel,
-                            submitted_at: payload.submitted_at
-                        })
+                        .select('student_id')
                         .eq('exam_code', examCode)
                         .ilike('student_id', studentId);
-                    if (updErr) throw updErr;
-                } else {
-                    // Nếu chưa có dòng nào thì mới Insert/Upsert
-                    const { error: insErr } = await clientDb
-                        .from('exam_results')
-                        .upsert(payload, { onConflict: 'exam_code,student_id' });
-                    if (insErr) throw insErr;
+
+                    if (selErr) throw selErr;
+
+                    if (existingRows && existingRows.length > 0) {
+                        const { error: updErr } = await clientDb
+                            .from('exam_results')
+                            .update({
+                                score: score10,
+                                is_submitted: true,
+                                progress: 100,
+                                client_status: submitLabel,
+                                submitted_at: payload.submitted_at
+                            })
+                            .eq('exam_code', examCode)
+                            .ilike('student_id', studentId);
+                        if (updErr) throw updErr;
+                    } else {
+                        const { error: insErr } = await clientDb
+                            .from('exam_results')
+                            .upsert(payload, { onConflict: 'exam_code,student_id' });
+                        if (insErr) throw insErr;
+                    }
                 }
 
                 successSync = true;
                 break; // Thành công -> Thoát vòng lặp
             } catch (err) {
                 lastErrText = err.message || "Lỗi kết nối";
-                console.warn(`[Lần ${attempt}/3] Lỗi gửi điểm thi Online:`, lastErrText);
+                console.warn(`[Lần ${attempt}/3] Lỗi gửi bài thi Online:`, lastErrText);
                 await new Promise(r => setTimeout(r, 800)); // Nghỉ 0.8s rồi thử lại
             }
         }
@@ -1524,7 +1562,7 @@ window.send_result_to_server = async function(correct_count, total_count, forced
         localStorage.setItem('submitted_' + examCode + '_' + studentId, 'true');
 
         if (successSync) {
-            console.log("✅ Đã cập nhật điểm thi Online lên Supabase thành công 100%!");
+            console.log("✅ Đã gửi bài thi Online lên Supabase thành công 100%!");
             return true;
         } else {
             // Lưu vào Két sắt Offline để tự động nộp bù khi có mạng lại
@@ -1921,38 +1959,46 @@ window.open_report_modal = function(qIndex) {
     document.body.insertAdjacentHTML('beforeend', html);
 };
 
-// 3. Hàm gửi Dữ liệu Cờ Báo Lỗi về Server
-window.submit_question_report = function(qIndex) {
+// 3. Hàm gửi Dữ liệu Cờ Báo Lỗi thẳng lên bảng public.question_reports trên Supabase
+window.submit_question_report = async function(qIndex) {
     let typeEl = document.getElementById(`report_type_${qIndex}`);
     let noteEl = document.getElementById(`report_note_${qIndex}`);
     if (!typeEl || !noteEl) return;
 
-    let q = window.questions[qIndex];
-    let reportData = {
-        student_id: window.current_student_id || "Guest",
-        subject: window.current_subject || "Không rõ môn",
-        lesson: q.lesson || "Chưa rõ bài",
-        question_id: q.id || (qIndex + 1),
-        question_text: q.q || q[3] || "Nội dung trống",
+    let q = window.questions[qIndex] || {};
+    let reportPayload = {
+        student_id: String(window.current_student_id || "Guest").trim(),
+        subject_key: String(window.current_subject || "unknown").trim(),
+        lesson: String(q.lesson || "Chưa rõ bài"),
+        question_id: String(q.id || (qIndex + 1)),
+        question_text: String(q.q || q.vi || q[3] || "Nội dung trống"),
         error_type: typeEl.value,
-        note: noteEl.value.trim()
+        note: noteEl.value.trim(),
+        status: 'pending'
     };
 
     let modalId = 'report_question_modal';
     let btn = document.querySelector(`#${modalId} .btn-danger`);
-    if(btn) { btn.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span> Đang gửi...`; btn.disabled = true; }
+    if (btn) {
+        btn.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span><span>Đang gửi...</span>`;
+        btn.disabled = true;
+    }
 
-    if (typeof google !== 'undefined' && google.script) {
-        google.script.run.withSuccessHandler(function(res) {
-            window.show_toast("Gửi báo cáo thành công! Cảm ơn thầy/bạn đã góp ý.");
-            document.getElementById(modalId).remove();
-        }).withFailureHandler(function(err) {
-            window.show_toast("Lỗi khi gửi báo cáo: " + err.message, true);
-            if(btn) { btn.innerHTML = `<i class="bi bi-send-fill me-1"></i> GỬI BÁO CÁO`; btn.disabled = false; }
-        }).submitQuestionReport(reportData); 
-    } else {
-        window.show_toast("Gửi báo cáo thành công (Chế độ giả lập).");
-        document.getElementById(modalId).remove();
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        if (!clientDb) throw new Error("Chưa kết nối Supabase!");
+
+        const { error } = await clientDb.from('question_reports').insert([reportPayload]);
+        if (error) throw error;
+
+        window.show_toast("✅ Đã gửi báo lỗi câu hỏi lên hệ thống!");
+        document.getElementById(modalId)?.remove();
+    } catch (err) {
+        window.show_toast("❌ Lỗi gửi báo cáo: " + err.message, true);
+        if (btn) {
+            btn.innerHTML = `<i class="bi bi-send-fill fs-5 me-2"></i><span>GỬI BÁO CÁO</span>`;
+            btn.disabled = false;
+        }
     }
 };
 // =========================================================================
@@ -2156,7 +2202,8 @@ window.set_hotspot_ans = function(e, idx, imgEl) {
     
     let ansStr = String(questions[idx].a || questions[idx].answer || '').trim();
     let isAndMode = ansStr.includes('|AND|');
-    let targetCount = isAndMode ? ansStr.replace(/\|AND\|/g, '|').split('|').filter(a => a.trim() !== '').length : 1;
+    let targetCount = Number(questions[idx].hotspot_target_count)
+        || (isAndMode ? ansStr.replace(/\|AND\|/g, '|').split('|').filter(a => a.trim() !== '').length : 1);
     
     let rect = imgEl.getBoundingClientRect();
     let x = ((e.clientX - rect.left) / rect.width) * 100;
@@ -2180,7 +2227,16 @@ window.set_hotspot_ans = function(e, idx, imgEl) {
     let tapHtml = `<div class="position-absolute translate-middle" style="left:${x}%; top:${y}%; width:24px; height:24px; background:radial-gradient(circle, #3b82f6 40%, transparent 60%); border:2px solid #fff; border-radius:50%; box-shadow:0 0 10px rgba(59,130,246,0.8); pointer-events:none; z-index:10;"></div>`;
     container.insertAdjacentHTML('beforeend', tapHtml);
 
-    if (tapCount < targetCount) return; 
+    if (tapCount < targetCount) return;
+
+    // Nếu đang Thi thật: không chấm xanh/đỏ tại trình duyệt, chỉ chốt điểm chạm và lưu nháp
+    if (window.is_study_mode === false) {
+        questions[idx].done = true;
+        if (typeof window.update_progress_bar === 'function') window.update_progress_bar(idx, questions.length);
+        if (typeof check_complete === 'function') check_complete();
+        if (typeof window.auto_save_exam_draft === 'function') window.auto_save_exam_draft();
+        return;
+    } 
 
     let isCorrect = window.check_hotspot_correct(questions[idx]);
     let markers = container.querySelectorAll('div[style*="z-index:10"]');
@@ -2224,7 +2280,9 @@ window.set_hotspot_ans = function(e, idx, imgEl) {
                 try { colList = JSON.parse(localStorage.getItem(colKey) || "[]"); } catch(e) {}
                 colList.push(itemDrop);
                 localStorage.setItem(colKey, JSON.stringify(colList));
-                if (typeof google !== 'undefined') google.script.run.syncUserInventory(window.current_student_id, inventory, JSON.stringify(colList));
+                if (typeof window.sync_user_inventory === 'function') {
+                    window.sync_user_inventory(window.current_student_id, inventory, JSON.stringify(colList));
+                }
 
                 let invEl = document.getElementById('dashboard_inventory_count'); if (invEl) invEl.innerText = inventory;
                 let miniCountStr = document.getElementById('mini_inventory_count'); if (miniCountStr) miniCountStr.innerText = inventory;

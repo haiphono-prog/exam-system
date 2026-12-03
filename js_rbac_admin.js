@@ -328,7 +328,7 @@ window.normalize_user_row_for_rbac = function(row) {
 
     return {
         student_id: String(row.student_id || '').trim(),
-        password: row.password || '123',
+        password: row.password || '',
         full_name: row.full_name || '',
         role: normRole,
         class_code: row.class_code || '',
@@ -968,8 +968,23 @@ window.delete_custom_role_template = function(roleKey) {
 window.load_rbac_users_from_db = async function() {
     try {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-        const { data, error } = await clientDb.from('users').select('*').limit(3000);
-        if (error) throw error;
+        const SAFE_USER_COLS = 'student_id, full_name, role, class_code, nganh_hoc, khoa_hoc, inventory, status, permissions, assigned_subjects, rbac_config';
+        let data = [];
+        let from = 0;
+        const pageSize = 1000;
+
+        while (true) {
+            const { data: chunk, error } = await clientDb
+                .from('users')
+                .select(SAFE_USER_COLS)
+                .order('student_id', { ascending: true })
+                .range(from, from + pageSize - 1);
+            if (error) throw error;
+            if (!chunk || chunk.length === 0) break;
+            data = data.concat(chunk);
+            if (chunk.length < pageSize) break;
+            from += pageSize;
+        }
 
         const rolePriority = { admin: 1, ktyh_dean: 2, ktyh_head: 3, ktyh_academic: 4, ktyh_specialist: 5, teacher: 6, proctor: 7, k12: 9 };
         window._rbacUsersCache = (data || [])
@@ -1117,9 +1132,13 @@ window.create_new_rbac_user_draft = function() {
     let defaultRole = (filterRole && filterRole !== 'all') ? filterRole : 'teacher';
     let preset = window.RBAC_ROLE_PRESETS[defaultRole] || window.RBAC_ROLE_PRESETS.teacher;
 
+    let randPwd = (typeof window.generate_random_password === 'function')
+        ? window.generate_random_password(8)
+        : Math.random().toString(36).slice(-8);
+
     window._rbacSelectedUser = {
         student_id: '',
-        password: '123',
+        password: randPwd,
         full_name: '',
         role: defaultRole,
         class_code: '',
@@ -1255,7 +1274,7 @@ window.render_rbac_detail_editor = function() {
             </div>
             <div class="col-4 col-md-2">
                 <label class="text-white-50 fw-bold" style="font-size: 0.66rem;">Mật khẩu *</label>
-                <input type="text" id="edit_rbac_password" class="form-control rbac-input-sm text-warning" value="${u.password || '123'}">
+                <input type="text" id="edit_rbac_password" class="form-control rbac-input-sm text-warning" value="${u.password || ''}" placeholder="${u._isNew ? 'Bắt buộc nhập' : 'Để trống = giữ cũ'}">
             </div>
             <div class="col-4 col-md-3">
                 <label class="text-white-50 fw-bold" style="font-size: 0.66rem;">Họ và tên *</label>
@@ -1359,8 +1378,12 @@ window.toggle_rbac_subject_chip = function(key, isChecked) {
 window.save_current_rbac_user = async function() {
     if (!window._rbacSelectedUser) return;
 
+    let isNewUser = Boolean(window._rbacSelectedUser._isNew);
     let studentId = document.getElementById('edit_rbac_student_id')?.value?.trim();
-    let password = document.getElementById('edit_rbac_password')?.value?.trim() || '123';
+    let rawPassInput = document.getElementById('edit_rbac_password')?.value?.trim() || '';
+    let password = isNewUser
+        ? (rawPassInput || (typeof window.generate_random_password === 'function' ? window.generate_random_password(8) : Math.random().toString(36).slice(-8)))
+        : rawPassInput; // Với tài khoản cũ: để trống = giữ nguyên mật khẩu hiện tại trên DB
     let fullName = document.getElementById('edit_rbac_full_name')?.value?.trim();
     let role = document.getElementById('edit_rbac_role')?.value || 'k12';
     let nganhHoc = document.getElementById('edit_rbac_nganh_hoc')?.value?.trim() || null;
@@ -1399,7 +1422,6 @@ window.save_current_rbac_user = async function() {
 
     let dbRowPayload = {
         student_id: studentId,
-        password: password,
         full_name: fullName,
         role: role,
         nganh_hoc: nganhHoc,
@@ -1415,23 +1437,29 @@ window.save_current_rbac_user = async function() {
             updated_at: new Date().toISOString()
         }
     };
+    if (password) dbRowPayload.password = password;
 
     try {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-        let { error } = await clientDb.from('users').upsert(dbRowPayload, { onConflict: 'student_id' });
+        let res = isNewUser
+            ? await clientDb.from('users').upsert(dbRowPayload, { onConflict: 'student_id' })
+            : await clientDb.from('users').update(dbRowPayload).eq('student_id', studentId);
 
-        if (error) {
+        if (res.error) {
             let safePayload = {
                 student_id: studentId,
-                password: password,
                 full_name: fullName,
                 role: role,
                 nganh_hoc: nganhHoc,
                 permissions: role === 'k12' ? '' : legacyPerm
             };
-            let retry = await clientDb.from('users').upsert(safePayload, { onConflict: 'student_id' });
+            if (password) safePayload.password = password;
+            let retry = isNewUser
+                ? await clientDb.from('users').upsert(safePayload, { onConflict: 'student_id' })
+                : await clientDb.from('users').update(safePayload).eq('student_id', studentId);
             if (retry.error) throw retry.error;
         }
+        delete dbRowPayload.password; // Không lưu ngược mật khẩu vào cache trình duyệt
 
         // Đồng bộ 2 chiều: Nếu đổi Role thuộc nhóm Khoa KTYH thì cập nhật luôn bảng public.staff_profiles
         if (['ktyh_dean', 'ktyh_head', 'ktyh_academic', 'ktyh_specialist', 'teacher'].includes(role)) {
@@ -1501,8 +1529,8 @@ window.open_rbac_bulk_import_modal = function() {
                     <select id="bulk_rbac_role" class="form-select rbac-input-sm text-warning">${roleOptionsHtml}</select>
                 </div>
                 <div class="col-4">
-                    <label class="text-white-50 small fw-bold">Mật khẩu mặc định</label>
-                    <input type="text" id="bulk_rbac_default_pass" class="form-control rbac-input-sm" value="123">
+                    <label class="text-white-50 small fw-bold">Mật khẩu (Trống = Ngẫu nhiên)</label>
+                    <input type="text" id="bulk_rbac_default_pass" class="form-control rbac-input-sm" value="" placeholder="Tự sinh 8 ký tự">
                 </div>
                 <div class="col-4">
                     <label class="text-white-50 small fw-bold">Lớp / Bộ môn mặc định</label>
@@ -1525,7 +1553,7 @@ window.open_rbac_bulk_import_modal = function() {
 window.execute_rbac_bulk_import = async function() {
     let raw = document.getElementById('bulk_rbac_tsv_text')?.value || '';
     let role = document.getElementById('bulk_rbac_role')?.value || 'k12';
-    let defaultPass = document.getElementById('bulk_rbac_default_pass')?.value?.trim() || '123';
+    let defaultPass = document.getElementById('bulk_rbac_default_pass')?.value?.trim() || '';
     let defaultDept = document.getElementById('bulk_rbac_default_dept')?.value?.trim() || '';
     let lines = raw.split(/\r?\n/).map(l => l.trim()).filter(l => l !== '');
 
@@ -1541,9 +1569,13 @@ window.execute_rbac_bulk_import = async function() {
         let dept = (parts[2] || '').trim() || defaultDept;
         if (!uid) return;
 
+        let itemPass = defaultPass || (typeof window.generate_random_password === 'function'
+            ? window.generate_random_password(8)
+            : Math.random().toString(36).slice(-8));
+
         records.push({
             student_id: uid,
-            password: defaultPass,
+            password: itemPass,
             full_name: name,
             role: role,
             nganh_hoc: dept,
@@ -1570,6 +1602,15 @@ window.execute_rbac_bulk_import = async function() {
             }));
             let retry = await clientDb.from('users').upsert(safeRecords, { onConflict: 'student_id' });
             if (retry.error) throw retry.error;
+        }
+        if (!defaultPass && typeof XLSX !== 'undefined' && records.length > 0) {
+            const credRows = records.map((r, i) => ({
+                "STT": i + 1, "Mã ID": r.student_id, "Họ và tên": r.full_name,
+                "Mật khẩu ngẫu nhiên": r.password, "Role": r.role, "Đơn vị": r.nganh_hoc
+            }));
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(credRows), "MatKhau_NhapLo");
+            XLSX.writeFile(wb, `Mat_Khau_Nhap_Lo_${role}_${new Date().toISOString().slice(0, 10)}.xlsx`);
         }
         document.getElementById('rbac_bulk_import_submodal')?.remove();
         await window.load_rbac_users_from_db();

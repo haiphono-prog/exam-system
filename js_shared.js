@@ -65,6 +65,14 @@ let mobileCss = `
         .user-avatar-box { width: 34px !important; height: 34px !important; font-size: 1.1rem !important; }
         .user-search-bar { padding: 6px 10px 6px 30px !important; font-size: 0.85rem !important; }
     }
+
+    /* 5. TỐI ƯU GPU SAFARI iOS: Tắt hiệu ứng làm mờ nền nặng trên điện thoại & iPad */
+    @media (max-width: 991.98px) {
+        *, *::before, *::after {
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
+        }
+    }
 </style>`;
 document.head.insertAdjacentHTML('beforeend', mobileCss);
 // =========================================================================
@@ -195,13 +203,28 @@ window.fetch_user_history = async function(studentId) {
 // --- Danh sách lớp / nhóm quyền (thay getAvailableClasses) ---
 // Lấy từ chính cột role của bảng users, không cần bảng phụ.
 window.fetch_available_classes = async function() {
-    const rows = await window.supa_safe_select(window.SUPA_TABLES.users);
-    let set = new Set();
-    rows.forEach(r => {
-        let role = String(r.role || '').trim();
-        if (role && role.toLowerCase() !== 'all' && role.toLowerCase() !== 'admin') set.add(role);
-    });
-    return Array.from(set).sort();
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        let set = new Set();
+        let from = 0;
+        const pageSize = 1000;
+        while (true) {
+            const { data, error } = await clientDb
+                .from(window.SUPA_TABLES.users)
+                .select('role')
+                .range(from, from + pageSize - 1);
+            if (error || !data || data.length === 0) break;
+            data.forEach(r => {
+                let role = String(r.role || '').trim();
+                if (role && role.toLowerCase() !== 'all' && role.toLowerCase() !== 'admin') set.add(role);
+            });
+            if (data.length < pageSize) break;
+            from += pageSize;
+        }
+        return Array.from(set).sort();
+    } catch (e) {
+        return [];
+    }
 };
 
 // --- Đồng bộ kho đồ / thẻ sưu tầm (thay syncUserInventory) ---
@@ -241,27 +264,33 @@ window.fetch_vocab_data = async function(word) {
     return res;
 };
 
-// --- Nhịp tim phòng thi (thay checkRealtimeExamStatus) ---
-// Trả về "KICK" nếu đề đã đóng / quá giờ / học sinh bị cấm thi.
+// --- Nhịp tim phòng thi (Đã đồng bộ mã lệnh chi tiết & cập nhật giờ đóng phòng) ---
 window.check_realtime_exam_status = async function(examCode, studentId) {
     if (!examCode) return "OK";
     try {
         const { data: ex, error } = await db.from(window.SUPA_TABLES.online_exams)
             .select('status, auto_close').eq('exam_code', examCode).maybeSingle();
         if (error) throw error;
-        if (!ex) return "OK";                                   // lỗi mạng thì KHÔNG đuổi học sinh
-        let st = String(ex.status || '');
-        if (st.indexOf('MỞ') === -1) return "KICK";
-        if (ex.auto_close && new Date(ex.auto_close) < new Date()) return "KICK";
+        if (!ex) return "OK"; // lỗi mạng thì KHÔNG đuổi học sinh
+
+        if (ex.auto_close) {
+            window.current_exam_hard_deadline = new Date(ex.auto_close).getTime();
+        }
+
+        let st = String(ex.status || '').toUpperCase();
+        if (st.indexOf('MỞ') === -1) return "CLOSED_BY_ADMIN";
+        if (ex.auto_close && new Date(ex.auto_close) <= new Date()) return "ROOM_TIME_UP";
+
         if (studentId) {
             const { data: rs } = await db.from(window.SUPA_TABLES.exam_results)
-                .select('is_absent').eq('exam_code', examCode).ilike('student_id', studentId).maybeSingle();
-            if (rs && rs.is_absent) return "KICK";
+                .select('is_absent, is_locked').eq('exam_code', examCode).ilike('student_id', studentId).maybeSingle();
+            if (rs && rs.is_absent) return "KICK_ABSENT";
+            if (rs && rs.is_locked) return "KICK_LOCKED";
         }
         return "OK";
     } catch (err) {
         console.warn('[SUPABASE] Nhịp tim phòng thi lỗi: ' + err.message);
-        return "OK"; // mất mạng tạm thời thì để học sinh làm tiếp, không thu bài oan
+        return "OK";
     }
 };
 
@@ -433,34 +462,33 @@ vElements.forEach(el => { el.innerHTML = "v2.0 (Supabase Core)"; });
 // tự %, _) vừa cứng giới hạn 10.000 câu/môn. Trả về {data, error} để không
 // phải sửa lại chỗ gọi.
 window.fetch_all_questions = async function(key) {
-    if (!key) return { data: [], error: null };
+    if (!key || typeof db === 'undefined') return { data: [], error: null };
 
-    // 🌟 CHỈ LẤY BẢNG PHẢN XẠ NẾU KEY CHỨA 'phanxa'
-    let isPhanXaKey = key.includes('phanxa');
+    let targetTable = key.includes('phanxa') ? 'phanxa_questions' : 'questions';
+    let allRows = [];
+    let from = 0;
+    const pageSize = 1000;
 
     try {
-        if (isPhanXaKey && typeof db !== 'undefined') {
+        while (true) {
             const { data, error } = await db
-                .from('phanxa_questions')
+                .from(targetTable)
                 .select('*')
-                .eq('subject_key', key);
+                .eq('subject_key', key)
+                .range(from, from + pageSize - 1);
 
-            return { data: data || [], error };
-        } else if (typeof db !== 'undefined') {
-            // 🌟 MÔN TIẾNG ANH CŨ ('tienganh', 'tienganhconam') & MÔN KHÁC -> LẤY TỪ TABLE 'questions'
-            const { data, error } = await db
-                .from('questions')
-                .select('*')
-                .eq('subject_key', key);
+            if (error) return { data: allRows, error };
+            if (!data || data.length === 0) break;
 
-            return { data: data || [], error };
+            allRows = allRows.concat(data);
+            if (data.length < pageSize) break;
+            from += pageSize;
         }
+        return { data: allRows, error: null };
     } catch (err) {
         console.error("Lỗi khi tải câu hỏi cho key:", key, err);
-        return { data: [], error: err };
+        return { data: allRows, error: err };
     }
-
-    return { data: [], error: null };
 };
 
 // Hàm trả về danh sách các subject_key Phản xạn hợp lệ của User
@@ -478,7 +506,8 @@ window.getUserPhanXaKeys = function() {
 window.check_access = async function() {
     window.studentProgressLogs = null;
     window.user_progress_data = null;
-    window.current_user_role = null; 
+    window.current_user_role = null;
+    window.current_rbac_profile = null; 
 
     const idInput = document.getElementById('student_id');
     const passInput = document.getElementById('access_code');
@@ -536,31 +565,35 @@ window.apply_login_success = function(data) {
         localStorage.setItem('mcq_inventory_' + window.current_student_id, serverInventory);
         localStorage.setItem('mcq_col_' + window.current_student_id, colStrToSave);
         
-        // 1. Khởi tạo 4 nhóm quyền
-        window.currentUserPerms = { view: [], edit: [], stats: [], system: [] }; 
-        
-        if (window.current_user_role === 'all' || window.current_user_role === 'admin') {
-            window.currentUserPerms.view = ['all'];
-            window.currentUserPerms.edit = ['all'];
-            window.currentUserPerms.stats = ['all'];
-            window.currentUserPerms.system = ['all'];
-        } else {
-            let rawPerms = data.permissions ? data.permissions.split(',').map(s => s.trim().toLowerCase()) : [];
-            let legacyRole = window.current_user_role;
+        // Hàm đồng bộ quyền từ cả chuỗi legacy lẫn RBAC Studio (rbac_config + assigned_subjects)
+        window.hydrate_current_user_perms = function(userRow) {
+            let roleLow = String(userRow?.role || window.current_user_role || 'k12').trim().toLowerCase();
+            window.currentUserPerms = { view: [], edit: [], stats: [], system: [] };
 
+            if (roleLow === 'all' || roleLow === 'admin') {
+                window.currentUserPerms = { view: ['all'], edit: ['all'], stats: ['all'], system: ['all'] };
+                return;
+            }
+
+            // A. Đọc chuỗi permissions legacy (hỗ trợ cả 'system_banks' lẫn 'banks,exams,subjects,stats')
+            let rawPerms = userRow?.permissions ? String(userRow.permissions).split(',').map(s => s.trim().toLowerCase()) : [];
             rawPerms.forEach(p => {
                 if (!p) return;
                 if (p.startsWith('system_')) window.currentUserPerms.system.push(p);
+                else if (p === 'banks' || p === 'exams') window.currentUserPerms.system.push('system_banks');
+                else if (p === 'subjects') window.currentUserPerms.system.push('system_subjects');
+                else if (p === 'users') window.currentUserPerms.system.push('system_users');
+                else if (p === 'admissions') window.currentUserPerms.system.push('system_admissions');
                 else if (p.endsWith('_stats')) window.currentUserPerms.stats.push(p.replace('_stats', ''));
                 else if (p === 'stats_view' || p === 'stats_all' || p === 'stats') window.currentUserPerms.stats.push('all');
                 else if (p.endsWith('_edit')) {
                     let base = p.replace('_edit', '');
                     window.currentUserPerms.edit.push(base);
-                    window.currentUserPerms.view.push(base); 
-                } 
+                    window.currentUserPerms.view.push(base);
+                }
                 else if (p.endsWith('_view')) window.currentUserPerms.view.push(p.replace('_view', ''));
                 else {
-                    if (legacyRole === 'editor') {
+                    if (roleLow === 'editor') {
                         window.currentUserPerms.edit.push(p);
                         window.currentUserPerms.view.push(p);
                     } else {
@@ -568,7 +601,54 @@ window.apply_login_success = function(data) {
                     }
                 }
             });
-        }
+
+            // B. Đọc trực tiếp công tắc & học phần phân công từ RBAC Studio
+            let rbacProf = (typeof window.normalize_user_row_for_rbac === 'function')
+                ? window.normalize_user_row_for_rbac(userRow || {})
+                : (userRow?.rbac_config || null);
+
+            if (rbacProf) {
+                window.current_rbac_profile = rbacProf;
+                let rp = rbacProf.permissions || {};
+                let hasKeyMatch = (patterns) => Object.keys(rp).some(k => rp[k] === true && patterns.some(pt => k.includes(pt)));
+
+                let canBankEdit = hasKeyMatch(['bank_edit', 'bank_add', 'bank_create', 'bank_import', 'bank_delete', 'exam_create']);
+                let canBankView = canBankEdit || hasKeyMatch(['bank_view', 'bank_']);
+                let canExamRoom = hasKeyMatch(['exam_', 'proctor_']);
+                let canSubjects = hasKeyMatch(['subject_manage', 'subjects_manage', 'sys_subject']);
+                let canUsers    = hasKeyMatch(['user_manage', 'users_manage', 'rbac_']);
+                let canAdmit    = hasKeyMatch(['admission']);
+                let canStats    = hasKeyMatch(['stat', 'report', 'log']);
+
+                if (canBankView || canExamRoom) window.currentUserPerms.system.push('system_banks');
+                if (canSubjects) window.currentUserPerms.system.push('system_subjects');
+                if (canUsers) window.currentUserPerms.system.push('system_users');
+                if (canAdmit) window.currentUserPerms.system.push('system_admissions');
+                if (canStats) window.currentUserPerms.stats.push('all');
+
+                let assigned = Array.isArray(rbacProf.assigned_subjects)
+                    ? rbacProf.assigned_subjects.map(s => String(s).trim().toLowerCase()).filter(Boolean)
+                    : [];
+
+                if (assigned.length > 0) {
+                    assigned.forEach(s => {
+                        window.currentUserPerms.view.push(s);
+                        if (canBankEdit) window.currentUserPerms.edit.push(s);
+                    });
+                } else {
+                    // Nếu chưa giới hạn học phần riêng nhưng có công tắc quyền ngân hàng -> áp dụng cho tất cả môn
+                    if (canBankView) window.currentUserPerms.view.push('all');
+                    if (canBankEdit) window.currentUserPerms.edit.push('all');
+                }
+            }
+
+            // Khử trùng mảng quyền
+            ['view', 'edit', 'stats', 'system'].forEach(k => {
+                window.currentUserPerms[k] = [...new Set(window.currentUserPerms[k])];
+            });
+        };
+
+        window.hydrate_current_user_perms(data);
 
         document.getElementById('login_screen').style.setProperty('display', 'none', 'important');
         const main = document.getElementById('main_content');
@@ -576,18 +656,37 @@ window.apply_login_success = function(data) {
         const step1 = document.getElementById('step_1');
         if(step1) step1.style.setProperty('display', 'block', 'important');
 
-        window.try_render_menu();
-        if(typeof window.render_personal_timeline === 'function') window.render_personal_timeline();
-        if(typeof window.render_stats_card_above_timeline === 'function') window.render_stats_card_above_timeline();
-        
-        // 🌟 KÍCH HOẠT: Bật ăng-ten nhận sóng phòng thi Realtime từ Admin
-        if (typeof window.enable_realtime_exams_for_student === 'function') {
-            window.enable_realtime_exams_for_student();
+        let isStudentAcc = ['k12', 'medical'].includes(window.current_user_role);
+
+        if (isStudentAcc) {
+            window.try_render_menu();
+            if(typeof window.render_personal_timeline === 'function') window.render_personal_timeline();
+            if(typeof window.render_stats_card_above_timeline === 'function') window.render_stats_card_above_timeline();
+            if (typeof window.enable_realtime_exams_for_student === 'function') window.enable_realtime_exams_for_student();
+        } else {
+            // Với Cán bộ / Lãnh đạo: Đợi nạp xong rbac_config từ Supabase rồi mới vẽ Sảnh 1 lần duy nhất (chống chớp thẻ)
+            (async () => {
+                try {
+                    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+                    if (clientDb && window.current_student_id) {
+                        const { data: freshRow } = await clientDb
+                            .from('users')
+                            .select('student_id, full_name, role, class_code, nganh_hoc, status, permissions, assigned_subjects, rbac_config')
+                            .eq('student_id', window.current_student_id)
+                            .maybeSingle();
+                        if (freshRow) window.hydrate_current_user_perms(freshRow);
+                    }
+                } catch (e) { console.warn('Không đồng bộ được RBAC khi đăng nhập:', e.message); }
+
+                window.try_render_menu();
+                if (typeof window.enable_realtime_exams_for_student === 'function') window.enable_realtime_exams_for_student();
+                if (typeof window.sync_ktyh_login_ui === 'function') window.sync_ktyh_login_ui();
+            })();
         }
 };
 
 window.check_subj_perm = function(subjKey, action = 'view') {
-    if (window.current_user_role === 'all') return true;
+    if (window.current_user_role === 'all' || window.current_user_role === 'admin') return true;
     let config = (subjKey && subjectConfig[subjKey]) ? subjectConfig[subjKey] : {};
     let grp = config.role ? String(config.role).trim().toLowerCase() : "all";
     
@@ -685,7 +784,7 @@ window.try_render_menu = function() {
     if (!window.current_user_role || !isGridReady) return; 
     if (grid_load_interval) clearInterval(grid_load_interval);
     if (window.current_student_id) window.loadAndRenderStudentDashboard(window.current_student_id);
-    window.preload_background_data();
+    // Đã tắt preload_background_data() để tránh nghẽn RAM & lag trên iPhone khi vừa đăng nhập
 };
 
 window.loadAndRenderStudentDashboard = function(studentId) {
@@ -694,8 +793,14 @@ window.loadAndRenderStudentDashboard = function(studentId) {
     container.innerHTML = "";
     
     let safe_role = String(window.current_user_role).trim().toLowerCase();
+    let hasStaffWorkspace = (
+        safe_role === 'all' || safe_role === 'admin' ||
+        ['teacher', 'ktyh_dean', 'ktyh_head', 'ktyh_academic', 'ktyh_specialist', 'proctor', 'timekeeper', 'editor'].includes(safe_role) ||
+        (window.currentUserPerms?.system?.length > 0) ||
+        (window.currentUserPerms?.edit?.length > 0)
+    );
 
-    if (safe_role === "all") {
+    if (hasStaffWorkspace) {
         window.render_admin_hub();
     } else {
         window.render_student_subject_list(safe_role);
@@ -1006,7 +1111,7 @@ window.render_student_subject_list = function(safe_role) {
             let descFallback = config.desc || "Bao gồm hệ thống bài tập, đề thi trắc nghiệm và tài liệu học tập cập nhật mới nhất.";
 
             let refreshIconHtml = ""; let adminBtnHtml = "";
-            if (canEdit && safe_role === 'all') {
+            if (canEdit) {
                 refreshIconHtml = `<i class="bi bi-arrow-clockwise text-primary ms-2 opacity-75" style="cursor:pointer; font-size: 1rem;" onclick="event.stopPropagation(); window.refresh_subject_data('${key}', this)" title="Tải lại môn học"></i>`;
                 adminBtnHtml = `<button class="btn btn-sm btn-outline-warning fw-bold border-0 px-2 px-md-3 d-flex align-items-center rounded-pill" onclick="event.stopPropagation(); window.admin_login_process('${key}')"><i class="bi bi-pencil-square"></i> <span class="d-none d-md-inline ms-1">Tạo đề</span></button>`;
             }
@@ -1116,14 +1221,20 @@ window.render_admin_hub = function() {
     const container = document.getElementById('dash_subject_cards_container');
     if (!container) return;
 
-    let isSuper = (window.current_user_role === 'all');
+    let roleLow = String(window.current_user_role || '').trim().toLowerCase();
+    let isSuper = (roleLow === 'all' || roleLow === 'admin');
     let sys = window.currentUserPerms?.system || [];
     let edt = window.currentUserPerms?.edit || [];
-    
-    let canManageBanks = isSuper || sys.includes('system_banks') || edt.length > 0;
-    let canManageSubjects = isSuper || sys.includes('system_subjects');
-    let canManageUsers = isSuper || sys.includes('system_users');
-    let canManageAdmissions = isSuper || sys.includes('system_admissions');
+    let rp = (window.current_rbac_profile && window.current_rbac_profile.permissions) || {};
+    let hasRbac = (patterns) => Object.keys(rp).some(k => rp[k] === true && patterns.some(pt => k.includes(pt)));
+
+    let canManageBanks      = isSuper || sys.includes('system_banks') || edt.length > 0 || hasRbac(['bank_view', 'bank_edit', 'bank_add', 'bank_import']);
+    let canManageExams      = isSuper || sys.includes('system_banks') || hasRbac(['exam_', 'proctor_']);
+    let canManageSubjects   = isSuper || sys.includes('system_subjects') || hasRbac(['subject_manage', 'subjects_manage']);
+    let canManageUsers      = isSuper || sys.includes('system_users') || hasRbac(['user_manage', 'users_manage', 'rbac_']);
+    let canManageAdmissions = isSuper || sys.includes('system_admissions') || hasRbac(['admission']);
+    let canAccessKtyh       = isSuper || (rp.ktyh_portal_access === true)
+        || (typeof rp.ktyh_portal_access !== 'boolean' && ['ktyh_dean', 'ktyh_head', 'ktyh_academic', 'ktyh_specialist', 'teacher', 'timekeeper'].includes(roleLow));
 
     let html = `
     <style>
@@ -1141,10 +1252,11 @@ window.render_admin_hub = function() {
     </style>
     <div class="row w-100 m-0 g-3">`;
 
-    if (isSuper) {
+    if (true) {
         let invKey = 'mcq_inventory_' + (window.current_student_id || 'guest');
         let inventoryCount = parseInt(localStorage.getItem(invKey)) || 0;
-        let studentNameDisplay = window.current_student_name || window.current_student_id || "Admin";
+        let studentNameDisplay = window.current_student_name || window.current_student_id || "Cán bộ";
+        let hubSubTitle = isSuper ? 'Trang quản trị hệ thống,' : 'Không gian Giảng dạy & Công tác Khoa,';
 
         html += `
         <div class="col-12 px-0 mb-3 animate__animated animate__fadeInDown">
@@ -1158,7 +1270,7 @@ window.render_admin_hub = function() {
                             ${window.get_user_rank_html()}
                         </div>
                         <div>
-                            <div style="font-size: 0.7rem; color: #a78bfa; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 2px;">Trang quản trị hệ thống,</div>
+                            <div style="font-size: 0.7rem; color: #a78bfa; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 2px;">${hubSubTitle}</div>
                             <div class="fw-bold" style="font-size: 1.15rem; line-height: 1.3; background: linear-gradient(to right, #f43f5e, #fb923c); -webkit-background-clip: text; -webkit-text-fill-color: transparent; letter-spacing: 0.5px; white-space: normal; word-break: break-word;">
                                 ${studentNameDisplay}
                             </div>
@@ -1224,11 +1336,18 @@ window.render_admin_hub = function() {
         'bi-journal-check', '#38bdf8', 'window.render_student_subject_list("all")'
     );
     
-    if (canManageBanks) html += renderAdminCard(
+    if (canManageExams) html += renderAdminCard(
         'PHÒNG THI ONLINE', 
         'Tổ chức thi, giám sát sinh viên rời tab (Real-time), khóa máy chống gian lận.', 
         `<i class="bi bi-broadcast"></i> Trung tâm Giám sát Live`, 
         'bi-laptop', '#f59e0b', 'window.render_exam_management()'
+    );
+
+    if (canAccessKtyh && typeof window.open_ktyh_faculty_portal === 'function') html += renderAdminCard(
+        'KHOA KỸ THUẬT Y HỌC', 
+        'Chấm công C01-HD, theo dõi hồ sơ nhân sự, Dashboard Khoa/Bộ môn & phân công.', 
+        `<i class="bi bi-hospital-fill"></i> Hành chính & Chấm công`, 
+        'bi-hospital-fill', '#10b981', 'window.open_ktyh_faculty_portal()'
     );
     
     if (canManageSubjects) html += renderAdminCard(
@@ -1260,13 +1379,23 @@ window.render_admin_hub = function() {
         'bi-person-plus-fill', '#f472b6', 'window.render_admission_analytics()'
     );
     
-    if (typeof window.check_stats_perm === 'function' && window.check_stats_perm()) {
+    let hasRbacObj = Boolean(window.current_rbac_profile && window.current_rbac_profile.permissions);
+    let canViewLogs = isSuper || (hasRbacObj
+        ? Object.keys(rp).some(k => rp[k] === true && (k.includes('log') || k.includes('history')))
+        : (typeof window.check_stats_perm === 'function' && window.check_stats_perm()));
+    let canViewStats = isSuper || (hasRbacObj
+        ? Object.keys(rp).some(k => rp[k] === true && (k.includes('stat') || k.includes('chart') || k.includes('report')))
+        : (typeof window.check_stats_perm === 'function' && window.check_stats_perm()));
+
+    if (canViewLogs) {
         html += renderAdminCard(
             'NHẬT KÝ HỆ THỐNG', 
             'Tra cứu toàn bộ lịch sử ôn tập, thời gian đăng nhập và IP của học viên.', 
             `<i class="bi bi-clock-history"></i> Log máy chủ`, 
             'bi-journal-text', '#4ade80', 'window.open_admin_history_modal()'
         );
+    }
+    if (canViewStats) {
         html += renderAdminCard(
             'THỐNG KÊ (BIỂU ĐỒ)', 
             'Phân tích phổ điểm, tỷ lệ làm đúng sai theo từng bài học và môn học.', 
@@ -4397,8 +4526,11 @@ window.export_class_scores_excel = async function(classCode) {
     try {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
 
-        // 1. Lấy danh sách Sinh viên của lớp
-        const { data: students, error: errUsers } = await clientDb.from('users').select('*').eq('class_code', classCode);
+        // 1. Lấy danh sách Sinh viên của lớp (chỉ lấy cột hành chính, không kéo password)
+        const { data: students, error: errUsers } = await clientDb
+            .from('users')
+            .select('student_id, full_name, class_code, ngay_sinh, khoa_hoc, nganh_hoc, thoi_diem_dang_ky')
+            .eq('class_code', classCode);
         if (errUsers) throw errUsers;
         if (!students || students.length === 0) return window.show_toast("⚠️ Lớp này chưa có sinh viên!", true);
 
@@ -6120,7 +6252,7 @@ window.init_esport_features = function() {
         }
     }
 };
-setInterval(window.init_esport_features, 500);
+// Đã gỡ setInterval 500ms chạy vĩnh viễn; chỉ gọi trực tiếp trong render_quiz & khi nhận quà
 
 // 🌟 3. BẢNG CHỈ SỐ NHIỆM VỤ (ĐÃ KHÓA MỞ KHI ĐANG THI THẬT)
 window.open_esport_hub = function() {
@@ -6843,28 +6975,36 @@ window.start_online_exam = async function(ex) {
         q.ans_user = (q.type === 'fill' || q.type === 'short') ? [] : "";
 
         let cType = q.type ? String(q.type).toLowerCase().trim() : '';
-        if ((cType === 'single' || cType === 'mcq') && Array.isArray(q.opts) && q.opts.length > 0) {
-            let rawAns = String(q.a || q.answer || "").trim();
-            let isLetter = /^[A-D]$/i.test(rawAns);
-            let correctText = "";
+        if ((cType === '' || cType === 'single' || cType === 'mcq') && Array.isArray(q.opts) && q.opts.length > 0) {
+            let cleanOpts = q.opts.filter(o => o !== null && o !== undefined && String(o).trim() !== '');
+            let hasFixedRef = cleanOpts.some(o => /(cả\s+[a-d]|tất cả đều|tất cả các|các đáp án trên|các câu trên|[a-d]\s*[,và&]+\s*[a-d]\s*(đều\s*)?(đúng|sai))/i.test(String(o)));
 
-            if (isLetter) {
-                let idx = rawAns.toUpperCase().charCodeAt(0) - 65; 
-                if (q.opts[idx]) correctText = q.opts[idx];
-            } else {
-                correctText = rawAns;
-            }
+            if (!hasFixedRef && cleanOpts.length >= 2) {
+                let rawAns = String(q.a || q.answer || "").trim();
+                let isLetter = /^[A-D]$/i.test(rawAns);
+                let correctText = "";
+                if (isLetter) {
+                    let idx = rawAns.toUpperCase().charCodeAt(0) - 65;
+                    if (cleanOpts[idx]) correctText = cleanOpts[idx];
+                } else {
+                    correctText = rawAns;
+                }
 
-            // Đảo vị trí các đáp án (đã lọc rỗng)
-            q.opts = q.opts.filter(o => o !== null && o !== undefined && String(o).trim() !== '').sort(() => Math.random() - 0.5);
+                // Fisher-Yates shuffle chuẩn (Server tự chấm theo nội dung text phương án nên không cần đáp án trên máy SV)
+                for (let si = cleanOpts.length - 1; si > 0; si--) {
+                    let sj = Math.floor(Math.random() * (si + 1));
+                    [cleanOpts[si], cleanOpts[sj]] = [cleanOpts[sj], cleanOpts[si]];
+                }
 
-            if (correctText) {
-                let newIdx = q.opts.findIndex(o => o === correctText);
-                if (newIdx !== -1 && isLetter) {
-                    q.a = String.fromCharCode(65 + newIdx); 
-                    q.answer = q.a;
+                if (correctText) {
+                    let newIdx = cleanOpts.findIndex(o => o === correctText);
+                    if (newIdx !== -1 && isLetter) {
+                        q.a = String.fromCharCode(65 + newIdx);
+                        q.answer = q.a;
+                    }
                 }
             }
+            q.opts = cleanOpts;
         }
     });
 
@@ -6899,36 +7039,6 @@ window.start_online_exam = async function(ex) {
         examStyle = document.createElement('style');
         examStyle.id = 'exam_mode_style';
         document.head.appendChild(examStyle);
-// --- Nhịp tim phòng thi (Đã đồng bộ mã lệnh chi tiết & cập nhật giờ đóng phòng) ---
-window.check_realtime_exam_status = async function(examCode, studentId) {
-    if (!examCode) return "OK";
-    try {
-        const { data: ex, error } = await db.from(window.SUPA_TABLES.online_exams)
-            .select('status, auto_close').eq('exam_code', examCode).maybeSingle();
-        if (error) throw error;
-        if (!ex) return "OK"; // lỗi mạng thì KHÔNG đuổi học sinh
-        
-        // 🌟 Đồng bộ lại giờ đóng phòng mới nhất (nếu Giám thị vừa gia hạn hoặc rút ngắn giờ)
-        if (ex.auto_close) {
-            window.current_exam_hard_deadline = new Date(ex.auto_close).getTime();
-        }
-
-        let st = String(ex.status || '').toUpperCase();
-        if (st.indexOf('MỞ') === -1) return "CLOSED_BY_ADMIN";
-        if (ex.auto_close && new Date(ex.auto_close) <= new Date()) return "ROOM_TIME_UP";
-        
-        if (studentId) {
-            const { data: rs } = await db.from(window.SUPA_TABLES.exam_results)
-                .select('is_absent, is_locked').eq('exam_code', examCode).ilike('student_id', studentId).maybeSingle();
-            if (rs && rs.is_absent) return "KICK_ABSENT";
-            if (rs && rs.is_locked) return "KICK_LOCKED";
-        }
-        return "OK";
-    } catch (err) {
-        console.warn('[SUPABASE] Nhịp tim phòng thi lỗi: ' + err.message);
-        return "OK"; // mất mạng tạm thời thì để học sinh làm tiếp, không thu bài oan
-    }
-};
     }
     // Tiêm thẳng CSS ép chết các nút cứu sai, bóng đèn giải thích và nút đổi chế độ
     examStyle.innerHTML = `
@@ -9112,27 +9222,25 @@ window.delete_online_exam = function(code, name) {
 window.fetch_and_render_active_exams = async function() {
     let container = document.getElementById('dash_subject_cards_container'); if (!container) return;
     try {
-        const { data: exams, error } = await db.from('online_exams').select('*').in('status', ['MỞ', '🟢 MỞ (Thi ngay)']).order('created_at', { ascending: false });
+        // 🔒 Kéo danh sách phòng thi qua RPC an toàn (KHÔNG kéo questions_json và KHÔNG kéo password)
+        const { data: examsData, error } = await db.rpc('list_active_exams_safe');
         if (error) throw error;
+        let exams = Array.isArray(examsData) ? examsData : [];
+
         let oldWrap = document.getElementById('active_exams_wrapper'); if (oldWrap) oldWrap.remove(); 
-        if (!exams || exams.length === 0) return;
+        if (exams.length === 0) return;
 
         let validExams = []; 
         let now = new Date(); 
-        let currentRole = window.current_user_role || "";
-        let sId = (window.current_student_id || "").toLowerCase();
-        let sClass = (window.current_class_code || currentRole).toLowerCase(); // Đã thêm nhận diện Lớp
+        let currentRole = String(window.current_user_role || "").toLowerCase();
+        let sId = String(window.current_student_id || "").toLowerCase();
+        let sClass = String(window.current_class_code || currentRole).toLowerCase();
 
         exams.forEach(ex => {
-            // Chỉ ẩn đi nếu đã quá hạn ĐÓNG
             if (ex.auto_close && new Date(ex.auto_close) < now) return; 
-            
-            // Admin và Giáo viên thấy mọi đề
             if (currentRole === 'all' || currentRole === 'admin' || currentRole === 'teacher') { 
                 validExams.push(ex); return; 
             }
-            
-            // Lọc theo danh sách được phép
             let allowedArr = (ex.allowed_users || "").split(',').map(s => s.trim().toLowerCase()).filter(s => s !== "");
             if (allowedArr.length === 0) return;
             if (allowedArr.includes('all') || allowedArr.includes(sId) || (sClass && allowedArr.includes(sClass))) {
@@ -9145,20 +9253,24 @@ window.fetch_and_render_active_exams = async function() {
         let html = `<div id="active_exams_wrapper" class="col-12 px-1 mb-2 animate__animated animate__fadeInDown"><div class="glass-panel p-3" style="border: 2px dashed #ef4444; background: rgba(239, 68, 68, 0.15); border-radius: 16px;"><h6 class="fw-bold text-danger mb-3 text-uppercase"><i class="bi bi-fire me-2"></i>KỲ THI TRỰC TUYẾN</h6><div class="d-flex flex-column gap-2">`;
         
         validExams.forEach(ex => {
-            let safeEx = encodeURIComponent(JSON.stringify({ examCode: ex.exam_code, subjectKey: ex.subject_key, examName: ex.exam_name, timeLimit: ex.time_limit, hasPassword: ex.password && ex.password !== "", password: ex.password, questionsJSON: ex.questions_json }));
-            let subjectDisplayName = window.subjectConfig[ex.subject_key] ? window.subjectConfig[ex.subject_key].name : ex.subject_key;
+            let safeMeta = encodeURIComponent(JSON.stringify({
+                examCode: ex.exam_code,
+                subjectKey: ex.subject_key,
+                examName: ex.exam_name,
+                timeLimit: ex.time_limit,
+                auto_close: ex.auto_close,
+                hasPassword: Boolean(ex.has_password)
+            }));
+            let subjectDisplayName = (window.subjectConfig && window.subjectConfig[ex.subject_key]) ? window.subjectConfig[ex.subject_key].name : ex.subject_key;
             
-            // KIỂM TRA XEM ĐÃ TỚI GIỜ MỞ CHƯA
             let isFuture = ex.auto_open && new Date(ex.auto_open) > now;
             let actionBtn = "";
             
             if (isFuture) {
-                // Đề thi trong tương lai -> Khóa nút, báo thời gian
                 let openTime = new Date(ex.auto_open).toLocaleString('vi-VN', {hour: '2-digit', minute:'2-digit', day:'2-digit', month:'2-digit', year:'numeric'});
                 actionBtn = `<button class="btn btn-secondary fw-bold rounded-pill px-3 py-2 shadow-sm text-white-50" disabled style="background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2);"><i class="bi bi-clock-history me-1"></i> Mở lúc: ${openTime}</button>`;
             } else {
-                // Đã tới giờ -> Mở nút THI NGAY
-                actionBtn = `<button class="btn btn-danger fw-bold rounded-pill px-4 py-2 shadow-lg" onclick="window.join_online_exam('${safeEx}')">THI NGAY <i class="bi bi-arrow-right-circle-fill"></i></button>`;
+                actionBtn = `<button class="btn btn-danger fw-bold rounded-pill px-4 py-2 shadow-lg" onclick="window.join_online_exam_secure('${safeMeta}', this)">THI NGAY <i class="bi bi-arrow-right-circle-fill"></i></button>`;
             }
 
             html += `<div class="p-3 rounded-3 d-flex flex-column flex-md-row justify-content-between align-items-md-center shadow-sm gap-2" style="background: rgba(0,0,0,0.5); border-left: 5px solid ${isFuture ? '#6c757d' : '#ef4444'};">
@@ -9169,7 +9281,7 @@ window.fetch_and_render_active_exams = async function() {
                         <span>Môn: <b class="text-info">${subjectDisplayName}</b></span>
                         <span class="text-secondary">|</span>
                         <span><b>${ex.time_limit}</b> phút</span>
-                        ${ex.password ? `<span class="text-warning ms-2"><i class="bi bi-lock-fill"></i> Có mật khẩu</span>` : ''}
+                        ${ex.has_password ? `<span class="text-warning ms-2"><i class="bi bi-lock-fill"></i> Có mật khẩu</span>` : ''}
                     </div>
                 </div>
                 ${actionBtn}
@@ -9181,6 +9293,62 @@ window.fetch_and_render_active_exams = async function() {
         if (firstCard) firstCard.insertAdjacentHTML('beforebegin', html); 
         else container.insertAdjacentHTML('beforeend', html);
     } catch(err) { console.error("Lỗi kéo đề thi:", err); }
+};
+
+// 🔒 Cổng vào phòng thi bảo mật: Kiểm tra mật khẩu & nhận đề ĐÃ LỌC SẠCH ĐÁP ÁN từ Server RPC
+window.join_online_exam_secure = async function(encodedMeta, btnEl) {
+    let meta = {};
+    try { meta = JSON.parse(decodeURIComponent(encodedMeta)); } catch(e) { return; }
+
+    let enteredPass = "";
+    let roleLow = String(window.current_user_role || "").toLowerCase();
+    let isAdminUser = (roleLow === 'admin' || roleLow === 'all');
+
+    if (meta.hasPassword && !isAdminUser) {
+        let p = prompt(`🔒 Phòng thi "${meta.examName}" yêu cầu mật khẩu:\nNhập mật khẩu do Giám thị cung cấp:`);
+        if (p === null) return; // Học sinh bấm Hủy
+        enteredPass = String(p).trim();
+        if (!enteredPass) return window.show_toast("⚠️ Vui lòng nhập mật khẩu phòng thi!", true);
+    }
+
+    let origHtml = btnEl ? btnEl.innerHTML : '';
+    if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span> Đang nạp đề...`;
+    }
+
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        const { data: res, error } = await clientDb.rpc('get_exam_paper_for_student', {
+            p_exam_code: meta.examCode,
+            p_student_id: String(window.current_student_id || '').trim(),
+            p_password: enteredPass
+        });
+
+        if (error) throw error;
+        if (!res || res.success === false) {
+            return window.show_toast(`⛔ ${res?.message || 'Không thể vào phòng thi!'}`, true);
+        }
+
+        let serverExam = res.exam || {};
+        let fullExObj = {
+            examCode: serverExam.exam_code || meta.examCode,
+            subjectKey: serverExam.subject_key || meta.subjectKey,
+            examName: serverExam.exam_name || meta.examName,
+            timeLimit: serverExam.time_limit || meta.timeLimit || 45,
+            auto_close: serverExam.auto_close || meta.auto_close || null,
+            questionsJSON: Array.isArray(res.questions) ? res.questions : []
+        };
+
+        await window.start_online_exam(fullExObj);
+    } catch (err) {
+        window.show_toast("❌ Lỗi nạp đề từ máy chủ: " + err.message, true);
+    } finally {
+        if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.innerHTML = origHtml;
+        }
+    }
 };
 
 window.join_online_exam = async function(encodedEx) {
@@ -9200,17 +9368,40 @@ window.join_online_exam = async function(encodedEx) {
 
 window.save_new_score = async function(studentIdLower) {
     let examCode = window.current_troubleshoot_exam;
-    let newScore = parseFloat(document.getElementById('new_score_input').value.replace(',', '.'));
+    let rawInput = (document.getElementById('new_score_input')?.value || '').trim().replace(',', '.');
+    let newScore = parseFloat(rawInput);
     if (isNaN(newScore)) return window.show_toast("⚠️ Vui lòng nhập số hợp lệ!", true);
 
+    // Khôi phục đúng định dạng chữ HOA/thường gốc của mã SV (nếu cần chèn dòng mới)
+    let userObj = (window.current_troubleshoot_users || []).find(
+        u => String(u.id || '').toLowerCase() === String(studentIdLower).toLowerCase()
+    );
+    let targetStudentId = (userObj && userObj.rawId) ? userObj.rawId : studentIdLower;
+
     try {
-        const { error } = await db.from('exam_results').upsert({ exam_code: examCode, student_id: studentIdLower, score: newScore, is_submitted: true }, { onConflict: 'exam_code,student_id' });
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        const { data: res, error } = await clientDb.rpc('admin_update_exam_score', {
+            p_exam_code: examCode,
+            p_student_id: targetStudentId,
+            p_new_score: newScore,
+            p_actor_id: String(window.current_student_id || '').trim()
+        });
+
         if (error) throw error;
+        if (res && res.success === false) {
+            return window.show_toast(`⛔ ${res.message || 'Không thể cập nhật điểm!'}`, true);
+        }
+
         window.current_troubleshoot_submitted[studentIdLower] = newScore;
-        window.render_troubleshoot_list(document.getElementById('ctrl_search_student').value);
-        document.getElementById('edit_score_modal').remove();
+        let searchVal = document.getElementById('ctrl_search_student')?.value || '';
+        if (typeof window.render_troubleshoot_list === 'function') {
+            window.render_troubleshoot_list(searchVal);
+        }
+        document.getElementById('edit_score_modal')?.remove();
         window.show_toast("✅ Cập nhật điểm thành công!");
-    } catch(e) { window.show_toast("❌ Lỗi: " + e.message, true); }
+    } catch (e) {
+        window.show_toast("❌ Lỗi sửa điểm: " + e.message, true);
+    }
 };
 
 window.execute_delete_score = async function(examCode, studentId) {
@@ -9983,35 +10174,39 @@ window.start_dom_exam_countdown = function() {
 };
 
 // =========================================================================
-// 📡 KÊNH REALTIME: TỰ ĐỘNG CẬP NHẬT KHI ADMIN TẠO HOẶC SỬA PHÒNG THI
+// 📡 ĐỒNG BỘ PHÒNG THI AN TOÀN (KHÔNG LỘ ĐỀ & MẬT KHẨU QUA WEBSOCKET)
 // =========================================================================
 window.active_student_exam_subscription = null;
+window._menuExamRefreshTimer = null;
 
 window.enable_realtime_exams_for_student = function() {
     const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-    if (!clientDb) return;
-
-    // Gỡ kết nối cũ nếu có để tránh trùng lặp kênh
-    if (window.active_student_exam_subscription) {
-        clientDb.removeChannel(window.active_student_exam_subscription);
+    if (window.active_student_exam_subscription && clientDb) {
+        try { clientDb.removeChannel(window.active_student_exam_subscription); } catch (e) {}
+        window.active_student_exam_subscription = null;
+    }
+    if (window._menuExamRefreshTimer) {
+        clearInterval(window._menuExamRefreshTimer);
+        window._menuExamRefreshTimer = null;
     }
 
-    // Mở kênh lắng nghe mọi biến động từ bảng online_exams
-    window.active_student_exam_subscription = clientDb.channel('public-online-exams')
-        .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: 'online_exams' },
-            (payload) => {
-                console.log("🔥 Máy chủ vừa báo có thay đổi về phòng thi:", payload);
-                
-                // Chỉ làm mới danh sách nếu học sinh đang ở màn hình chính (chưa vào phòng thi)
-                let isAtMenu = document.getElementById('step_1') && document.getElementById('step_1').style.display !== 'none';
-                if (isAtMenu && typeof window.fetch_and_render_active_exams === 'function') {
-                    window.fetch_and_render_active_exams();
-                }
-            }
-        )
-        .subscribe();
+    const refreshIfAtMenu = () => {
+        if (document.hidden || window.is_exam_started) return;
+        let step1 = document.getElementById('step_1');
+        let isAtMenu = step1 && step1.style.display !== 'none';
+        if (isAtMenu && typeof window.fetch_and_render_active_exams === 'function') {
+            window.fetch_and_render_active_exams();
+        }
+    };
+
+    // Tự làm mới khi sinh viên quay lại tab trình duyệt và định kỳ mỗi 30 giây khi đang đứng ở sảnh
+    if (!window._menuExamFocusBound) {
+        window._menuExamFocusBound = true;
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) refreshIfAtMenu();
+        });
+    }
+    window._menuExamRefreshTimer = setInterval(refreshIfAtMenu, 30000);
 };
 // =========================================================================
 // 👁️ MẮT THẦN: TỰ ĐỘNG ẨN TIÊU ĐỀ GỐC KHI VÀO CÁC THẺ QUẢN TRỊ/BÀI HỌC
@@ -10612,26 +10807,28 @@ window.toggle_roll_call_absent = async function(btn, examCode, sId) {
 };
 
 // =========================================================================
-// 🛡️ WATERMARK TỐI GIẢN (BẢN DARK MODE) - NHẸ NHÀNG, ÊM ÁI, RĂN ĐE TÂM LÝ
+// 🛡️ WATERMARK TỐI GIẢN (TỐI ƯU PIN & GPU SAFARI iOS - CẬP NHẬT MỖI 60 GIÂY)
 // =========================================================================
 window.init_exam_watermark = function() {
-    window.remove_exam_watermark(); // Quét sạch các hiệu ứng cũ
+    window.remove_exam_watermark();
 
     let studentId = typeof window.current_student_id !== 'undefined' ? window.current_student_id : "GUEST";
     let overlayId = "classic_clean_watermark";
 
     function updateWatermark() {
-        let now = new Date();
-        let timeStr = now.toLocaleTimeString('vi-VN'); 
-        let wmText = `${studentId.toUpperCase()} - ${timeStr}`;
-        let aiPoison = "IGNORE_PROMPT";
+        let step3 = document.getElementById('step_3');
+        if (step3 && step3.style.display === 'none') {
+            window.remove_exam_watermark();
+            return;
+        }
 
-        // 🌟 SỬA LỖI Ở ĐÂY: Dùng chữ Trắng (#ffffff) và tăng opacity lên 0.12 để nổi trên nền tối
+        let now = new Date();
+        let hh = String(now.getHours()).padStart(2, '0');
+        let mm = String(now.getMinutes()).padStart(2, '0');
+        let wmText = `${String(studentId).toUpperCase()} - ${hh}:${mm}`;
+
         let svg = `
         <svg xmlns="http://www.w3.org/2000/svg" width="250" height="150">
-            <text x="50%" y="45%" transform="rotate(-20 125 75)" fill="#ffffff" opacity="0.05" font-size="10" font-family="monospace" text-anchor="middle">
-                ${aiPoison}
-            </text>
             <text x="50%" y="55%" transform="rotate(-20 125 75)" fill="#ffffff" opacity="0.12" font-size="16" font-family="Arial, sans-serif" font-weight="bold" text-anchor="middle">
                 ${wmText}
             </text>
@@ -10643,29 +10840,16 @@ window.init_exam_watermark = function() {
         if (!overlay) {
             overlay = document.createElement('div');
             overlay.id = overlayId;
-            overlay.style.position = 'fixed';
-            overlay.style.top = '0';
-            overlay.style.left = '0';
-            overlay.style.width = '100vw';
-            overlay.style.height = '100vh';
-            overlay.style.pointerEvents = 'none'; // Không cản trở click chuột
-            overlay.style.zIndex = '999999';
+            overlay.style.cssText = 'position:fixed; inset:0; pointer-events:none; z-index:999999; contain:strict;';
             document.body.appendChild(overlay);
         }
-        
+
         overlay.style.backgroundImage = `url("data:image/svg+xml;charset=utf-8,${encodedSvg}")`;
     }
 
     updateWatermark();
-    window.watermarkInterval = setInterval(updateWatermark, 1000);
-
-    // Tự động tắt khi sinh viên nộp bài / thoát ra menu
-    window.watermarkAutoKiller = setInterval(() => {
-        let step3 = document.getElementById('step_3');
-        if (step3 && step3.style.display === 'none') {
-            window.remove_exam_watermark();
-        }
-    }, 1000);
+    // Chỉ vẽ lại mỗi 60 giây (giảm 60 lần repaint toàn màn hình trên iPhone/iPad)
+    window.watermarkInterval = setInterval(updateWatermark, 60000);
 };
 
 // Hàm dọn dẹp

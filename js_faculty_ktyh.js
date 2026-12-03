@@ -42,7 +42,7 @@ window.KTYH_ATTENDANCE_SYMBOLS = {
 };
 
 window._ktyhState = {
-    activeTab: 'overview',         // 'overview' | 'timesheet' | 'profiles' | 'subjects_exams'
+    activeTab: 'overview',         // 'overview' | 'kpi' | 'timesheet' | 'profiles' | 'subjects_exams'
     previewRole: null,             // Chỉ dành cho Admin xem thử góc nhìn các cấp khác
     selectedDept: 'ALL',
     selectedMonth: new Date().getMonth() + 1,
@@ -53,7 +53,16 @@ window._ktyhState = {
     activeBrushSymbol: '+',
     searchQuery: '',
     profilesList: [],
-    timesheetMap: {}
+    timesheetMap: {},
+    // 🌟 Dữ liệu KPI & Realtime
+    kpiPeriod: `${new Date().getFullYear()}-Q${Math.floor(new Date().getMonth() / 3) + 1}`,
+    kpiFilterStatus: 'ALL',
+    kpiFilterStaff: 'ALL',
+    kpiCatalog: [],
+    kpiRecords: [],
+    kpiRealtimeStatus: 'OFF',
+    kpiChannel: null,
+    activeResponseKpiId: null
 };
 
 // =========================================================================
@@ -266,6 +275,8 @@ window.get_current_ktyh_profile = function() {
     const canAccessAcademic = checkPerm('bank_view_questions', ['admin', 'ktyh_dean', 'ktyh_head', 'ktyh_academic', 'teacher'].includes(activeRole))
         || checkPerm('exam_create_and_config', ['admin', 'ktyh_dean', 'ktyh_head', 'ktyh_academic', 'teacher'].includes(activeRole));
 
+    const canAssignKpi = ['admin', 'ktyh_dean', 'ktyh_head'].includes(activeRole) || canApproveTs;
+
     // Ma trận quyền hạn chuẩn 6 tầng (điều khiển trực tiếp từ RBAC Studio)
     const perms = {
         isAdmin:             activeRole === 'admin',
@@ -278,17 +289,24 @@ window.get_current_ktyh_profile = function() {
         canViewSensitive:    checkPerm('ktyh_hr_view_sensitive', ['admin', 'ktyh_dean'].includes(activeRole)),
         canViewTimesheetAll: canManageTs,
         canApproveTimesheet: canApproveTs,
+        canAssignKpi:        canAssignKpi,
+        canApproveKpi:       canAssignKpi,
         canExportFullC01:    checkPerm('ktyh_export_full_c01', ['admin', 'ktyh_dean', 'ktyh_head', 'ktyh_academic'].includes(activeRole) || isTimekeeper),
         canAccessAcademic:   canAccessAcademic,
         isPersonalOnly:      !(canManageTs || canViewAllDepts || canEditRole)
     };
 
-    // Dựng danh sách Tab ĐỘNG theo đúng công tắc RBAC đang bật (tắt quyền nào ẩn tab đó ngay)
+    // Dựng danh sách Tab ĐỘNG — Đưa Dashboard KPI & Giao/Phản hồi KPI lên trọng tâm
     let tabs = [];
     if (perms.canPortalAccess) {
-        if (perms.isAdmin || perms.canViewAllDepts || perms.canApproveTimesheet) {
-            tabs.push({ id: 'overview', label: perms.canViewAllDepts ? 'Dashboard Khoa' : 'Dashboard Bộ môn', icon: 'bi-pie-chart-fill' });
+        if (perms.isAdmin || perms.canViewAllDepts || perms.canApproveTimesheet || perms.canAssignKpi) {
+            tabs.push({ id: 'overview', label: perms.canViewAllDepts ? 'Dashboard KPI & Khoa' : 'Dashboard KPI Bộ môn', icon: 'bi-speedometer2' });
         }
+        tabs.push({
+            id: 'kpi',
+            label: perms.canAssignKpi ? 'Giao & Duyệt KPI' : 'KPI & Phản hồi',
+            icon: 'bi-bullseye'
+        });
         tabs.push({ id: 'timesheet', label: perms.canViewTimesheetAll ? 'Chấm công (C01-HD)' : 'Lịch tự chấm công', icon: 'bi-calendar2-check-fill' });
         tabs.push({ id: 'profiles', label: perms.isPersonalOnly ? 'Hồ sơ cá nhân' : 'Hồ sơ Nhân sự', icon: 'bi-person-vcard-fill' });
         if (perms.canAccessAcademic) {
@@ -322,45 +340,6 @@ window.can_access_ktyh_portal = function() {
     }
     return ['ktyh_dean', 'ktyh_head', 'ktyh_academic', 'ktyh_specialist', 'teacher', 'timekeeper'].includes(r) || r.includes('gv');
 };
-
-// Tự động gắn thẻ vào Sảnh Quản trị (Admin Hub)
-(function autoInjectKtyhCardToHub() {
-    const injectHook = () => {
-        if (typeof window.render_admin_hub === 'function' && !window._isKtyhHubHooked) {
-            const _orig = window.render_admin_hub;
-            window._isKtyhHubHooked = true;
-            window.render_admin_hub = function(...args) {
-                let res = _orig.apply(this, args);
-                try {
-                    if (!window.can_access_ktyh_portal()) return res;
-                    let row = document.querySelector('#dash_subject_cards_container .row');
-                    if (row && !document.getElementById('ktyh_hub_card_entry')) {
-                        let prof = window.get_current_ktyh_profile();
-                        row.insertAdjacentHTML('beforeend', `
-                        <div id="ktyh_hub_card_entry" class="col-12 col-md-6 px-1 animate__animated animate__zoomIn">
-                            <div class="admin-dash-card" onclick="window.open_ktyh_faculty_portal()" style="border-color: rgba(16, 185, 129, 0.45); background: linear-gradient(135deg, #111827 0%, #064e3b 100%);">
-                                <div class="admin-dash-icon" style="color: #34d399; border: 1px solid rgba(52, 211, 153, 0.4); background: rgba(16, 185, 129, 0.15);">
-                                    <i class="bi bi-hospital-fill"></i>
-                                </div>
-                                <div class="admin-dash-info">
-                                    <div class="admin-dash-title" style="color: #34d399;">KHOA KỸ THUẬT Y HỌC</div>
-                                    <div class="admin-dash-desc">Cổng điều hành phân cấp 6 tầng: Nhân sự Viên chức/HĐLĐ, Chấm công C01-HD &amp; Học phần.</div>
-                                    <div class="admin-dash-stats" style="color: #a7f3d0; border: 1px solid rgba(52, 211, 153, 0.4);">
-                                        <i class="bi bi-person-badge-fill"></i> ${prof.levelTitle}
-                                    </div>
-                                </div>
-                            </div>
-                        </div>`);
-                    }
-                } catch (e) {}
-                return res;
-            };
-        }
-    };
-    window.addEventListener('load', injectHook);
-    setTimeout(injectHook, 500);
-})();
-
 // =========================================================================
 // ☁️ 3. ĐỒNG BỘ DỮ LIỆU SUPABASE (staff_profiles & staff_timesheets)
 // =========================================================================
@@ -403,11 +382,21 @@ window.load_ktyh_db_data = async function() {
         if (!clientDb) return;
 
         let curUid = String(window.current_student_id || '').trim();
-        const [profRes, tsRes, curUserRes] = await Promise.all([
+        let kpiPeriod = window._ktyhState.kpiPeriod;
+        const [profRes, tsRes, curUserRes, kpiCatRes, kpiRecRes] = await Promise.all([
             clientDb.from('staff_profiles').select('*').order('first_name', { ascending: true }),
             clientDb.from('staff_timesheets').select('*').eq('month_key', monthKey),
-            curUid ? clientDb.from('users').select('*').eq('student_id', curUid).maybeSingle() : Promise.resolve({ data: null })
+            curUid ? clientDb.from('users').select('student_id, full_name, role, class_code, nganh_hoc, status, permissions, assigned_subjects, rbac_config').eq('student_id', curUid).maybeSingle() : Promise.resolve({ data: null }),
+            clientDb.from('ktyh_kpi_catalog').select('*').eq('is_active', true).order('id', { ascending: true }),
+            clientDb.from('ktyh_kpi_records').select('*').eq('period_key', kpiPeriod).order('updated_at', { ascending: false })
         ]);
+
+        if (kpiCatRes && !kpiCatRes.error && Array.isArray(kpiCatRes.data)) {
+            window._ktyhState.kpiCatalog = kpiCatRes.data;
+        }
+        if (kpiRecRes && !kpiRecRes.error && Array.isArray(kpiRecRes.data)) {
+            window._ktyhState.kpiRecords = kpiRecRes.data;
+        }
 
         // Nạp quyền RBAC mới nhất từ Supabase cho tài khoản đang đăng nhập
         if (curUserRes && curUserRes.data && typeof window.normalize_user_row_for_rbac === 'function') {
@@ -492,11 +481,24 @@ window.save_ktyh_timesheets_to_db = async function(targetStaffCode = null, appro
 // =========================================================================
 // 📥 4. NHẬP FILE Vien chuc.xlsx / HĐLĐ (CHỈ DÀNH CHO ADMIN)
 // =========================================================================
+window.generate_random_password = function(len = 8) {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+    let out = '';
+    if (window.crypto && window.crypto.getRandomValues) {
+        const arr = new Uint32Array(len);
+        window.crypto.getRandomValues(arr);
+        for (let i = 0; i < len; i++) out += chars[arr[i] % chars.length];
+    } else {
+        for (let i = 0; i < len; i++) out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return out;
+};
+
 window.download_ktyh_staff_excel_template = function() {
     if (typeof XLSX === 'undefined') return window.show_toast("⚠️ Chưa nạp SheetJS!", true);
     const sampleRows = [
-        { "MaCB": "huyen_nvd", "HoTen": "Nguyễn Viết Diệu Huyền", "MatKhau": "123456", "BoMon": "BM_KTXN", "LoaiHD": "HDLD", "ChucVu": "ktyh_specialist", "ChamCong": "CO", "KyHieuMacDinh": "+" },
-        { "MaCB": "duc_hn",    "HoTen": "Hồ Ngọc Đức",            "MatKhau": "123456", "BoMon": "BM_KTXN", "LoaiHD": "HDLD", "ChucVu": "teacher",         "ChamCong": "",   "KyHieuMacDinh": "+" }
+        { "MaCB": "mau_cv01", "HoTen": "Nguyễn Văn Mẫu 1", "MatKhau": "", "BoMon": "BM_KTXN", "LoaiHD": "HDLD", "ChucVu": "ktyh_specialist", "ChamCong": "CO", "KyHieuMacDinh": "+" },
+        { "MaCB": "mau_gv02", "HoTen": "Trần Thị Mẫu 2",   "MatKhau": "", "BoMon": "BM_KTXN", "LoaiHD": "HDLD", "ChucVu": "teacher",         "ChamCong": "",   "KyHieuMacDinh": "+" }
     ];
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.json_to_sheet(sampleRows);
@@ -524,7 +526,7 @@ window.open_ktyh_staff_import_modal = function() {
             <div class="flex-grow-1 overflow-auto pe-1" style="min-height: 0; overscroll-behavior: contain; touch-action: pan-y;">
                 <div class="p-3 rounded-3 mb-3" style="background: rgba(16,185,129,0.1); border: 1px solid rgba(16,185,129,0.45);">
                     <div class="fw-bold text-success mb-1"><i class="bi bi-file-earmark-excel-fill me-1"></i> Cách 1: Tải trực tiếp file <code>Vien chuc.xlsx</code> (27 cột) hoặc file Mẫu HĐLĐ</div>
-                    <div class="small text-white-50 mb-2">Tự động nhận diện 27 cột, tách Bộ môn, tạo tài khoản đăng nhập mới (MK mặc định <code>123456</code>), bảo toàn mật khẩu &amp; quyền Admin của tài khoản cũ.</div>
+                    <div class="small text-white-50 mb-2">Tự động nhận diện 27 cột, tách Bộ môn, tạo tài khoản đăng nhập mới với <b>mật khẩu ngẫu nhiên 8 ký tự</b> (tự xuất Excel danh sách mật khẩu cho tài khoản mới), bảo toàn mật khẩu &amp; quyền Admin của tài khoản cũ.</div>
                     <div class="d-flex gap-2 align-items-center flex-wrap">
                         <input type="file" accept=".xlsx,.xls" class="form-control ktyh-input-sm flex-grow-1" style="height:auto!important; padding:7px!important;" onchange="window.handle_ktyh_universal_excel_upload(this)">
                         <button type="button" class="btn btn-sm btn-outline-info fw-bold" onclick="window.download_ktyh_staff_excel_template()"><i class="bi bi-download me-1"></i> Tải mẫu HĐLĐ</button>
@@ -534,7 +536,7 @@ window.open_ktyh_staff_import_modal = function() {
                 <div class="p-3 rounded-3" style="background: #121417; border: 1px solid #2b3035;">
                     <label class="fw-bold text-warning small text-uppercase mb-1 d-block"><i class="bi bi-clipboard-plus-fill me-1"></i> Cách 2: Copy-Paste nhanh từ Excel</label>
                     <div class="text-white-50 mb-1" style="font-size: 0.72rem;">Thứ tự: <code>MaCB [Tab] HoTen [Tab] MatKhau [Tab] BoMon [Tab] LoaiHD [Tab] ChucVu [Tab] ChamCong(CO) [Tab] KyHieu</code></div>
-                    <textarea id="ktyh_import_tsv_box" class="form-control ktyh-input-sm font-monospace" style="height: 120px !important;" placeholder="huyen_nvd&#9;Nguyễn Viết Diệu Huyền&#9;123456&#9;BM_KTXN&#9;HDLD&#9;ktyh_specialist&#9;CO&#9;+"></textarea>
+                    <textarea id="ktyh_import_tsv_box" class="form-control ktyh-input-sm font-monospace" style="height: 120px !important;" placeholder="mau_cv01&#9;Nguyễn Văn Mẫu 1&#9;&#9;BM_KTXN&#9;HDLD&#9;ktyh_specialist&#9;CO&#9;+"></textarea>
                     <div class="text-end mt-2">
                         <button type="button" class="btn btn-sm btn-info fw-bold text-dark px-3" onclick="window.execute_ktyh_tsv_import()"><i class="bi bi-check2-all me-1"></i> Nhập từ ô Copy-Paste</button>
                     </div>
@@ -603,7 +605,7 @@ window.handle_ktyh_universal_excel_upload = function(input) {
                         contract_type: 'VC', dept_code: deptCode, ktyh_role: ktyhRole, is_timekeeper: false, default_attendance_sym: '+'
                     });
                     usersToUpsert.push({
-                        student_id: staffCode, password: '123456', full_name: fullName, role: ktyhRole,
+                        student_id: staffCode, password: '', full_name: fullName, role: ktyhRole,
                         nganh_hoc: window.KTYH_DEPARTMENTS[deptCode]?.short || deptCode,
                         permissions: ktyhRole === 'ktyh_dean' ? 'banks,exams,subjects,stats' : 'banks,exams,stats', status: 'active'
                     });
@@ -627,7 +629,7 @@ window.handle_ktyh_universal_excel_upload = function(input) {
                         default_attendance_sym: String(r['KyHieuMacDinh'] || '+').trim().toUpperCase() || '+'
                     });
                     usersToUpsert.push({
-                        student_id: code, password: String(r['MatKhau'] || '123456').trim(), full_name: name, role: ktyhRole,
+                        student_id: code, password: String(r['MatKhau'] || '').trim(), full_name: name, role: ktyhRole,
                         nganh_hoc: window.KTYH_DEPARTMENTS[deptCode]?.short || deptCode,
                         permissions: ktyhRole === 'ktyh_dean' ? 'banks,exams,subjects,stats' : 'banks,exams,stats', status: 'active'
                     });
@@ -664,7 +666,7 @@ window.execute_ktyh_tsv_import = async function() {
             job_position: window.KTYH_ROLE_META[ktyhRole]?.short || 'Giảng viên', default_attendance_sym: defSym
         });
         usersArr.push({
-            student_id: code, password: (cols[2] || '').trim() || '123456', full_name: name, role: ktyhRole,
+            student_id: code, password: (cols[2] || '').trim(), full_name: name, role: ktyhRole,
             nganh_hoc: window.KTYH_DEPARTMENTS[deptCode]?.short || deptCode, permissions: 'banks,exams,stats', status: 'active'
         });
     });
@@ -695,7 +697,7 @@ window.commit_ktyh_staff_to_supabase = async function(usersPayloads, profilesPay
         if (!ex) {
             toInsert.push({
                 student_id: u.student_id,
-                password: (u.password && String(u.password).trim() !== '') ? String(u.password).trim() : '123456',
+                password: (u.password && String(u.password).trim() !== '') ? String(u.password).trim() : window.generate_random_password(8),
                 full_name: u.full_name, role: u.role || 'teacher', nganh_hoc: u.nganh_hoc || '',
                 permissions: u.permissions || 'banks,exams,stats', status: u.status || 'active'
             });
@@ -709,6 +711,23 @@ window.commit_ktyh_staff_to_supabase = async function(usersPayloads, profilesPay
     if (toInsert.length > 0) {
         const { error: errIns } = await clientDb.from('users').insert(toInsert);
         if (errIns) throw errIns;
+
+        // Tự động xuất danh sách mật khẩu ngẫu nhiên của tài khoản vừa tạo mới để Admin bàn giao
+        if (typeof XLSX !== 'undefined') {
+            const credRows = toInsert.map((u, idx) => ({
+                "STT": idx + 1,
+                "Mã tài khoản": u.student_id,
+                "Họ và tên": u.full_name,
+                "Mật khẩu mới": u.password,
+                "Vai trò": u.role,
+                "Đơn vị": u.nganh_hoc
+            }));
+            const wb = XLSX.utils.book_new();
+            const ws = XLSX.utils.json_to_sheet(credRows);
+            ws['!cols'] = [{ wch: 5 }, { wch: 16 }, { wch: 28 }, { wch: 14 }, { wch: 16 }, { wch: 16 }];
+            XLSX.utils.book_append_sheet(wb, ws, "MatKhau_Moi");
+            XLSX.writeFile(wb, `Mat_Khau_Tai_Khoan_Moi_KTYH_${new Date().toISOString().slice(0, 10)}.xlsx`);
+        }
     }
     if (toUpdate.length > 0) {
         await Promise.all(toUpdate.map(item => clientDb.from('users').update(item.patch).eq('student_id', item.rawId)));
@@ -731,6 +750,16 @@ window.open_ktyh_faculty_portal = async function() {
     window._ktyhState.previewRole = null;
     await window.load_ktyh_db_data();
     window.render_ktyh_portal_shell();
+    if (typeof window.init_ktyh_kpi_realtime === 'function') {
+        window.init_ktyh_kpi_realtime();
+    }
+};
+
+window.close_ktyh_faculty_portal = function() {
+    if (typeof window.destroy_ktyh_kpi_realtime === 'function') {
+        window.destroy_ktyh_kpi_realtime();
+    }
+    document.getElementById('ktyh_faculty_portal_modal')?.remove();
 };
 
 // Vẽ lại khung Modal (dùng khi mở lần đầu hoặc khi Admin chuyển góc nhìn Xem thử)
@@ -895,6 +924,7 @@ window.render_ktyh_active_view = function() {
         return;
     }
     if (tab === 'overview') window.render_ktyh_overview_tab(box, prof);
+    else if (tab === 'kpi') window.render_ktyh_kpi_tab(box, prof);
     else if (tab === 'timesheet') window.render_ktyh_timesheet_tab(box, prof);
     else if (tab === 'profiles') window.render_ktyh_profiles_tab(box, prof);
     else window.render_ktyh_subjects_exams_tab(box, prof);
@@ -977,23 +1007,41 @@ window.render_ktyh_overview_tab = function(box, prof) {
 
     let rightChartBarsHtml = '';
     if (!isDeptScoped) {
-        let maxDept = Math.max(1, ...Object.keys(window.KTYH_DEPARTMENTS).map(k => allList.filter(x => x.dept_code === k).length));
         rightChartBarsHtml = Object.values(window.KTYH_DEPARTMENTS).map(d => {
             let dList = allList.filter(x => x.dept_code === d.code);
+            let dTotal = dList.length;
             let dApproved = dList.filter(x => ['dean_approved', 'head_approved'].includes(monthMap[x.staff_code]?.status)).length;
-            let barW = Math.round((dList.length / maxDept) * 100);
-            let appW = dList.length > 0 ? Math.round((dApproved / dList.length) * 100) : 0;
+            let dSubmitted = dList.filter(x => monthMap[x.staff_code]?.status === 'submitted').length;
+
+            // Tỷ trọng quân số Bộ môn trên toàn Khoa
+            let staffSharePct = allList.length > 0 ? Math.round((dTotal / allList.length) * 100) : 0;
+            // Tỷ lệ duyệt công & chờ duyệt tính chuẩn trên 100% quân số của chính Bộ môn đó
+            let appPct = dTotal > 0 ? Math.round((dApproved / dTotal) * 100) : 0;
+            let subPct = dTotal > 0 ? Math.round((dSubmitted / dTotal) * 100) : 0;
+            if (appPct + subPct > 100) subPct = Math.max(0, 100 - appPct);
+
             return `
             <div class="mb-2" style="cursor:pointer;" onclick="window._ktyhState.selectedDept='${d.code}'; window.switch_ktyh_tab('timesheet')" title="Bấm để mở chấm công ${d.name}">
-                <div class="d-flex justify-content-between align-items-center mb-1" style="font-size:0.76rem;">
-                    <span class="fw-bold text-white"><i class="bi ${d.icon} me-1" style="color:${d.color};"></i>${d.short}</span>
-                    <span class="text-white-50"><b class="text-white">${dList.length}</b> người • Đã duyệt: <b class="text-success">${dApproved}/${dList.length}</b> (${appW}%)</span>
+                <div class="d-flex justify-content-between align-items-center mb-1 flex-wrap gap-1" style="font-size:0.76rem;">
+                    <span class="fw-bold text-white">
+                        <i class="bi ${d.icon} me-1" style="color:${d.color};"></i>${d.short}
+                        <span class="text-white-50 fw-normal">(${dTotal} người • ${staffSharePct}%)</span>
+                    </span>
+                    <span class="text-white-50">
+                        Đã duyệt: <b class="text-success">${dApproved}/${dTotal} (${appPct}%)</b>${dSubmitted > 0 ? ` • Tự chấm: <b class="text-warning">${dSubmitted} (${subPct}%)</b>` : ''}
+                    </span>
                 </div>
-                <div style="height:10px; background:#0f172a; border-radius:999px; overflow:hidden; border:1px solid #262b31;">
-                    <div style="width:${barW}%; height:100%; background:linear-gradient(90deg, ${d.color}, #38bdf8); border-radius:999px; transition:width 0.4s ease;"></div>
+                <div class="d-flex" style="height:10px; background:#0f172a; border-radius:999px; overflow:hidden; border:1px solid #262b31;">
+                    <div style="width:${appPct}%; height:100%; background:linear-gradient(90deg, #10b981, #34d399); transition:width 0.4s ease;" title="Đã duyệt: ${appPct}%"></div>
+                    <div style="width:${subPct}%; height:100%; background:#f59e0b; transition:width 0.4s ease;" title="GV tự chấm (chờ duyệt): ${subPct}%"></div>
                 </div>
             </div>`;
-        }).join('');
+        }).join('') + `
+        <div class="d-flex gap-3 flex-wrap pt-2 mt-2 border-top border-secondary border-opacity-25 text-white-50" style="font-size:0.7rem;">
+            <span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:#10b981;" class="me-1"></span>Đã duyệt (% quân số BM)</span>
+            <span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:#f59e0b;" class="me-1"></span>GV tự chấm (chờ duyệt)</span>
+            <span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:#0f172a;border:1px solid #475569;" class="me-1"></span>Chưa chấm / Nháp</span>
+        </div>`;
     } else {
         const statusBars = [
             { label: '🏛️ Khoa đã phê duyệt',  count: tsCounts.dean_approved, color: '#10b981' },
@@ -1073,7 +1121,10 @@ window.render_ktyh_overview_tab = function(box, prof) {
             </div>
         </div>
 
-        <!-- 4 Thẻ KPI Tổng hợp -->
+        <!-- 🌟 KHỐI DASHBOARD KPI ĐIỀU HÀNH THỜI GIAN THỰC -->
+        ${typeof window.build_ktyh_kpi_dashboard_widget === 'function' ? window.build_ktyh_kpi_dashboard_widget(prof) : ''}
+
+        <!-- 4 Thẻ Nhân sự & Chấm công -->
         <div class="row g-2 mb-3">
             <div class="col-6 col-md-3">
                 <div class="ktyh-card" style="border-top: 3px solid #38bdf8;">
@@ -1782,15 +1833,971 @@ window.render_ktyh_subjects_exams_tab = function(box) {
     </div>`;
 };
 
+
 // =========================================================================
-// 🚀 TỰ ĐỘNG ĐIỀU HƯỚNG NGAY KHI ĐĂNG NHẬP (HỖ TRỢ SPA KHÔNG TẢI LẠI TRANG)
+// 🎯 11. ENGINE GIAO KPI HÀNG LOẠT & PHẢN HỒI THỜI GIAN THỰC (REALTIME)
 // =========================================================================
-(function initKtyhAutoLoginRouter() {
-    if (window._ktyhLoginWatcherStarted) return;
-    window._ktyhLoginWatcherStarted = true;
+window.KTYH_KPI_PILLARS = {
+    teaching:   { label: 'Giảng dạy & Khảo thí', short: 'Giảng dạy',  color: '#38bdf8', icon: 'bi-mortarboard-fill' },
+    research:   { label: 'NCKH & Chuyên môn',    short: 'NCKH',       color: '#a855f7', icon: 'bi-lightbulb-fill' },
+    discipline: { label: 'Kỷ luật & Chấm công',  short: 'Kỷ luật',    color: '#10b981', icon: 'bi-calendar2-check-fill' },
+    task:       { label: 'Nhiệm vụ được giao',   short: 'Giao việc',  color: '#f59e0b', icon: 'bi-list-task' }
+};
+
+window.KTYH_KPI_STATUS_META = {
+    todo:          { label: 'Mới giao',        badge: 'bg-secondary text-white',    icon: 'bi-circle' },
+    in_progress:   { label: 'Đang thực hiện',  badge: 'bg-info text-dark',          icon: 'bi-hourglass-split' },
+    submitted:     { label: 'GV đã phản hồi',  badge: 'bg-warning text-dark',       icon: 'bi-send-check-fill' },
+    head_approved: { label: 'Bộ môn đã duyệt', badge: 'bg-primary text-white',      icon: 'bi-check2-circle' },
+    dean_approved: { label: 'Khoa đã chốt',    badge: 'bg-success text-white',      icon: 'bi-patch-check-fill' },
+    rejected:      { label: 'Cần bổ sung',     badge: 'bg-danger text-white',       icon: 'bi-arrow-counterclockwise' }
+};
+
+window._ktyhEsc = function(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+};
+
+window.get_kpi_effective_score = function(rec) {
+    if (rec.dean_score !== null && rec.dean_score !== undefined && rec.dean_score !== '') return Number(rec.dean_score);
+    if (rec.head_score !== null && rec.head_score !== undefined && rec.head_score !== '') return Number(rec.head_score);
+    if (rec.self_score !== null && rec.self_score !== undefined && rec.self_score !== '') return Number(rec.self_score);
+    let target = Number(rec.target_value) || 0;
+    let actual = Number(rec.actual_value) || 0;
+    if (target <= 0) return 0;
+    return Math.min(100, Math.round((actual / target) * 100));
+};
+
+window.get_kpi_period_options = function() {
+    let yr = new Date().getFullYear();
+    let opts = [];
+    [yr, yr + 1].forEach(y => {
+        for (let q = 1; q <= 4; q++) opts.push({ key: `${y}-Q${q}`, type: 'quarter', label: `Quý ${q} / ${y}` });
+        opts.push({ key: `${y}-HK1`, type: 'semester', label: `Học kỳ I (${y})` });
+        opts.push({ key: `${y}-HK2`, type: 'semester', label: `Học kỳ II (${y})` });
+        for (let m = 1; m <= 12; m++) {
+            let mm = String(m).padStart(2, '0');
+            opts.push({ key: `${y}-${mm}`, type: 'month', label: `Tháng ${mm}/${y}` });
+        }
+    });
+    return opts;
+};
+
+// Lấy danh sách bản ghi KPI trong phạm vi thẩm quyền của tài khoản hiện tại
+window.get_scoped_kpi_records = function(prof) {
+    let all = window._ktyhState.kpiRecords || [];
+    if (prof.perms.isAdmin || prof.perms.canViewAllDepts) return all;
+    if (prof.perms.canAssignKpi) {
+        return all.filter(r => r.dept_code === prof.deptCode || String(r.staff_code).toLowerCase() === String(prof.staff_code).toLowerCase());
+    }
+    return all.filter(r => String(r.staff_code).toLowerCase() === String(prof.staff_code).toLowerCase());
+};
+
+// Tải lại riêng bảng KPI khi đổi Kỳ đánh giá
+window.reload_ktyh_kpi_records = async function(periodKey) {
+    if (periodKey) window._ktyhState.kpiPeriod = periodKey;
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        if (!clientDb) return;
+        const { data, error } = await clientDb
+            .from('ktyh_kpi_records')
+            .select('*')
+            .eq('period_key', window._ktyhState.kpiPeriod)
+            .order('updated_at', { ascending: false });
+        if (error) throw error;
+        window._ktyhState.kpiRecords = data || [];
+        window.render_ktyh_active_view();
+    } catch (e) {
+        window.show_toast("❌ Lỗi tải KPI: " + e.message, true);
+    }
+};
+
+// 📡 KÊNH SUPABASE REALTIME CHO KPI (TỰ CẬP NHẬT KHÔNG CẦN F5)
+window.init_ktyh_kpi_realtime = function() {
+    window.destroy_ktyh_kpi_realtime();
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    if (!clientDb) return;
+
+    window._ktyhState.kpiChannel = clientDb
+        .channel('ktyh-kpi-live-' + Date.now())
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'ktyh_kpi_records' }, (payload) => {
+            let evt = payload.eventType;
+            let rowNew = payload.new;
+            let rowOld = payload.old;
+            let curPeriod = window._ktyhState.kpiPeriod;
+            let prof = window.get_current_ktyh_profile();
+            let list = window._ktyhState.kpiRecords || [];
+
+            if (evt === 'DELETE' && rowOld) {
+                window._ktyhState.kpiRecords = list.filter(x => String(x.id) !== String(rowOld.id));
+            } else if (rowNew && rowNew.period_key === curPeriod) {
+                let idx = list.findIndex(x => String(x.id) === String(rowNew.id));
+                if (idx > -1) list[idx] = rowNew;
+                else list.unshift(rowNew);
+                window._ktyhState.kpiRecords = list;
+
+                // Thông báo nổi Realtime đúng đối tượng
+                let isMyKpi = String(rowNew.staff_code).toLowerCase() === String(prof.staff_code).toLowerCase();
+                let isMyDept = prof.perms.canViewAllDepts || (prof.perms.canAssignKpi && rowNew.dept_code === prof.deptCode);
+                let staffObj = (window._ktyhState.profilesList || []).find(p => String(p.staff_code).toLowerCase() === String(rowNew.staff_code).toLowerCase());
+                let staffLabel = staffObj ? staffObj.full_name : rowNew.staff_code;
+
+                if (evt === 'INSERT' && isMyKpi && String(rowNew.assigned_by).toLowerCase() !== String(prof.staff_code).toLowerCase()) {
+                    window.show_toast(`🎯 Bạn vừa được giao KPI mới: "${rowNew.title}"`);
+                } else if (evt === 'UPDATE') {
+                    if (isMyDept && !isMyKpi && rowNew.status === 'submitted') {
+                        window.show_toast(`⚡ ${staffLabel} vừa gửi phản hồi KPI "${rowNew.title}"!`);
+                    } else if (isMyKpi && ['head_approved', 'dean_approved', 'rejected'].includes(rowNew.status)) {
+                        let stTxt = window.KTYH_KPI_STATUS_META[rowNew.status]?.label || rowNew.status;
+                        window.show_toast(`📣 Lãnh đạo vừa cập nhật KPI "${rowNew.title}": ${stTxt}`);
+                    }
+                }
+            }
+
+            // Vẽ lại giao diện ngay nếu đang ở tab KPI hoặc Dashboard
+            if (document.getElementById('ktyh_faculty_portal_modal') && ['kpi', 'overview'].includes(window._ktyhState.activeTab)) {
+                window.render_ktyh_active_view();
+            }
+            // Nếu đang mở cửa sổ trao đổi đúng KPI đó -> làm mới luồng phản hồi tức thì
+            if (rowNew && String(window._ktyhState.activeResponseKpiId) === String(rowNew.id) && document.getElementById('ktyh_kpi_response_modal')) {
+                window.refresh_kpi_feedback_thread_dom(rowNew);
+            }
+        })
+        .subscribe((status) => {
+            window._ktyhState.kpiRealtimeStatus = (status === 'SUBSCRIBED') ? 'LIVE' : status;
+            let dot = document.getElementById('ktyh_kpi_live_badge');
+            if (dot) {
+                dot.innerHTML = status === 'SUBSCRIBED'
+                    ? `<span class="badge bg-success"><i class="bi bi-broadcast me-1"></i>LIVE REALTIME</span>`
+                    : `<span class="badge bg-secondary">${status}</span>`;
+            }
+        });
+};
+
+window.destroy_ktyh_kpi_realtime = function() {
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    if (window._ktyhState.kpiChannel && clientDb) {
+        try { clientDb.removeChannel(window._ktyhState.kpiChannel); } catch (e) {}
+    }
+    window._ktyhState.kpiChannel = null;
+    window._ktyhState.kpiRealtimeStatus = 'OFF';
+};
+
+// 📊 WIDGET DASHBOARD KPI ĐIỀU HÀNH (NHÚNG TRỰC TIẾP LÊN ĐẦU TAB OVERVIEW)
+window.build_ktyh_kpi_dashboard_widget = function(prof) {
+    let recs = window.get_scoped_kpi_records(prof);
+    let todayIso = new Date().toISOString().slice(0, 10);
+    let total = recs.length;
+    let approved = recs.filter(r => ['head_approved', 'dean_approved'].includes(r.status)).length;
+    let waiting = recs.filter(r => r.status === 'submitted').length;
+    let overdue = recs.filter(r => r.deadline && r.deadline < todayIso && !['head_approved', 'dean_approved'].includes(r.status)).length;
+
+    let sumWeighted = 0, sumW = 0;
+    recs.forEach(r => {
+        let w = Number(r.weight) || 1;
+        sumWeighted += window.get_kpi_effective_score(r) * w;
+        sumW += w;
+    });
+    let avgScore = sumW > 0 ? Math.round((sumWeighted / sumW) * 10) / 10 : 0;
+    let donePct = total > 0 ? Math.round((approved / total) * 100) : 0;
+
+    // Thanh xếp hạng điểm KPI theo Bộ môn (Lãnh đạo Khoa) hoặc theo Giảng viên (Lãnh đạo Bộ môn)
+    let rankTitle = prof.perms.canViewAllDepts ? 'ĐIỂM KPI TRUNG BÌNH THEO BỘ MÔN' : 'TIẾN ĐỘ KPI TỪNG GIẢNG VIÊN TRONG BỘ MÔN';
+    let rankRowsHtml = '';
+
+    if (prof.perms.canViewAllDepts) {
+        rankRowsHtml = Object.values(window.KTYH_DEPARTMENTS).map(d => {
+            let dRecs = recs.filter(r => r.dept_code === d.code);
+            let sw = 0, wSum = 0;
+            dRecs.forEach(r => { let w = Number(r.weight) || 1; sw += window.get_kpi_effective_score(r) * w; wSum += w; });
+            let sc = wSum > 0 ? Math.round(sw / wSum) : 0;
+            let dWait = dRecs.filter(r => r.status === 'submitted').length;
+            return `
+            <div class="mb-2" style="cursor:pointer;" onclick="window._ktyhState.selectedDept='${d.code}'; window.switch_ktyh_tab('kpi')">
+                <div class="d-flex justify-content-between align-items-center mb-1" style="font-size:0.75rem;">
+                    <span class="fw-bold text-white"><i class="bi ${d.icon} me-1" style="color:${d.color};"></i>${d.short} <span class="text-white-50 fw-normal">(${dRecs.length} KPI)</span></span>
+                    <span>${dWait > 0 ? `<span class="badge bg-warning text-dark me-1">${dWait} chờ duyệt</span>` : ''}<b class="${sc >= 80 ? 'text-success' : (sc >= 50 ? 'text-info' : 'text-warning')}">${sc}/100đ</b></span>
+                </div>
+                <div style="height:8px; background:#0f172a; border-radius:999px; overflow:hidden; border:1px solid #262b31;">
+                    <div style="width:${sc}%; height:100%; background:${d.color}; transition:width 0.3s;"></div>
+                </div>
+            </div>`;
+        }).join('');
+    } else {
+        let deptStaff = (window._ktyhState.profilesList || []).filter(p => p.dept_code === prof.deptCode);
+        rankRowsHtml = deptStaff.slice(0, 10).map(st => {
+            let sRecs = recs.filter(r => String(r.staff_code).toLowerCase() === String(st.staff_code).toLowerCase());
+            let sw = 0, wSum = 0;
+            sRecs.forEach(r => { let w = Number(r.weight) || 1; sw += window.get_kpi_effective_score(r) * w; wSum += w; });
+            let sc = wSum > 0 ? Math.round(sw / wSum) : 0;
+            let sWait = sRecs.filter(r => r.status === 'submitted').length;
+            return `
+            <div class="mb-2" style="cursor:pointer;" onclick="window._ktyhState.kpiFilterStaff='${window._ktyhEsc(st.staff_code)}'; window.switch_ktyh_tab('kpi')">
+                <div class="d-flex justify-content-between align-items-center mb-1" style="font-size:0.75rem;">
+                    <span class="fw-bold text-white">${window._ktyhEsc(st.full_name)} <span class="text-white-50 fw-normal">(${sRecs.length} KPI)</span></span>
+                    <span>${sWait > 0 ? `<span class="badge bg-warning text-dark me-1">${sWait} mới phản hồi</span>` : ''}<b class="text-info">${sc}/100đ</b></span>
+                </div>
+                <div style="height:8px; background:#0f172a; border-radius:999px; overflow:hidden; border:1px solid #262b31;">
+                    <div style="width:${sc}%; height:100%; background:linear-gradient(90deg,#0ea5e9,#10b981);"></div>
+                </div>
+            </div>`;
+        }).join('') || '<div class="text-white-50 small">Chưa có giảng viên trong bộ môn.</div>';
+    }
+
+    return `
+    <div class="ktyh-card mb-3" style="border: 1px solid rgba(16, 185, 129, 0.55); background: linear-gradient(135deg, #0f172a 0%, #111827 100%);">
+        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3 pb-2 border-bottom border-secondary border-opacity-50">
+            <div class="d-flex align-items-center gap-2 flex-wrap">
+                <span class="fw-bold text-success text-uppercase" style="font-size:0.88rem;"><i class="bi bi-bullseye me-1"></i> TRUNG TÂM ĐIỀU HÀNH KPI — KỲ ${window._ktyhEsc(window._ktyhState.kpiPeriod)}</span>
+                <span id="ktyh_kpi_live_badge">${window._ktyhState.kpiRealtimeStatus === 'LIVE' ? '<span class="badge bg-success"><i class="bi bi-broadcast me-1"></i>LIVE REALTIME</span>' : '<span class="badge bg-secondary">Đang kết nối...</span>'}</span>
+            </div>
+            <div class="d-flex gap-2 flex-wrap">
+                ${prof.perms.canAssignKpi ? `<button type="button" class="btn btn-sm btn-success fw-bold px-3" onclick="window.open_ktyh_kpi_assign_modal()"><i class="bi bi-plus-circle-fill me-1"></i>Giao KPI mới</button>` : ''}
+                <button type="button" class="btn btn-sm btn-outline-info fw-bold px-2" onclick="window.switch_ktyh_tab('kpi')"><i class="bi bi-chat-dots-fill me-1"></i>Chi tiết &amp; Phản hồi (${waiting})</button>
+                <button type="button" class="btn btn-sm btn-outline-warning fw-bold px-2" onclick="window.export_ktyh_kpi_excel()"><i class="bi bi-file-earmark-excel-fill me-1"></i>Xuất Excel KPI</button>
+            </div>
+        </div>
+        <div class="row g-2 mb-3">
+            <div class="col-6 col-md-3"><div class="p-2 rounded-3" style="background:#181b1f; border-top:3px solid #10b981;"><div class="text-white-50 fw-bold" style="font-size:0.68rem;">ĐIỂM KPI TRUNG BÌNH</div><div class="fs-4 fw-bold text-success">${avgScore}<span class="fs-6 text-white-50">/100</span></div><div class="small text-white-50">Tổng ${total} đầu việc KPI</div></div></div>
+            <div class="col-6 col-md-3"><div class="p-2 rounded-3" style="background:#181b1f; border-top:3px solid #38bdf8;"><div class="text-white-50 fw-bold" style="font-size:0.68rem;">ĐÃ DUYỆT HOÀN THÀNH</div><div class="fs-4 fw-bold text-info">${approved}/${total} <span class="fs-6">(${donePct}%)</span></div><div class="small text-white-50">Bộ môn / Ban Chủ nhiệm</div></div></div>
+            <div class="col-6 col-md-3"><div class="p-2 rounded-3" style="background:#181b1f; border-top:3px solid #f59e0b; cursor:pointer;" onclick="window._ktyhState.kpiFilterStatus='submitted'; window.switch_ktyh_tab('kpi');"><div class="text-white-50 fw-bold" style="font-size:0.68rem;">GV PHẢN HỒI CHỜ DUYỆT</div><div class="fs-4 fw-bold text-warning">${waiting} KPI</div><div class="small text-white-50">Bấm để thẩm định ngay →</div></div></div>
+            <div class="col-6 col-md-3"><div class="p-2 rounded-3" style="background:#181b1f; border-top:3px solid #ef4444; cursor:pointer;" onclick="window._ktyhState.kpiFilterStatus='OVERDUE'; window.switch_ktyh_tab('kpi');"><div class="text-white-50 fw-bold" style="font-size:0.68rem;">QUÁ HẠN CHƯA XONG</div><div class="fs-4 fw-bold text-danger">${overdue} KPI</div><div class="small text-white-50">Cảnh báo điểm nghẽn</div></div></div>
+        </div>
+        <div class="p-2 px-3 rounded-3" style="background:#121417; border:1px solid #262b31;">
+            <div class="fw-bold text-info small text-uppercase mb-2"><i class="bi bi-bar-chart-line-fill me-1"></i> ${rankTitle}</div>
+            ${rankRowsHtml}
+        </div>
+    </div>`;
+};
+
+// 🎯 TAB GIAO KPI & PHẢN HỒI THỜI GIAN THỰC (CHO CẢ LÃNH ĐẠO & GIẢNG VIÊN)
+window.render_ktyh_kpi_tab = function(box, prof) {
+    let allStaff = window._ktyhState.profilesList || [];
+    let staffDict = {};
+    allStaff.forEach(p => { staffDict[String(p.staff_code).toLowerCase()] = p; });
+
+    let recs = window.get_scoped_kpi_records(prof);
+    let deptFilter = prof.perms.canViewAllDepts ? (window._ktyhState.selectedDept || 'ALL') : prof.deptCode;
+    let stFilter = window._ktyhState.kpiFilterStatus || 'ALL';
+    let staffFilter = prof.perms.canAssignKpi ? (window._ktyhState.kpiFilterStaff || 'ALL') : prof.staff_code;
+    let q = (window._ktyhState.searchQuery || '').trim();
+    let todayIso = new Date().toISOString().slice(0, 10);
+
+    let filtered = recs.filter(r => {
+        if (prof.perms.canViewAllDepts && deptFilter !== 'ALL' && r.dept_code !== deptFilter) return false;
+        if (prof.perms.canAssignKpi && staffFilter !== 'ALL' && String(r.staff_code).toLowerCase() !== String(staffFilter).toLowerCase()) return false;
+        if (stFilter === 'OVERDUE') {
+            if (!(r.deadline && r.deadline < todayIso && !['head_approved', 'dean_approved'].includes(r.status))) return false;
+        } else if (stFilter !== 'ALL' && r.status !== stFilter) return false;
+        if (q) {
+            let stObj = staffDict[String(r.staff_code).toLowerCase()];
+            let hay = `${r.title} ${r.staff_code} ${stObj ? stObj.full_name : ''} ${r.note || ''}`;
+            if (!window.clean_vn_str(hay).includes(window.clean_vn_str(q))) return false;
+        }
+        return true;
+    });
+
+    let periodOptsHtml = window.get_kpi_period_options().map(o =>
+        `<option value="${o.key}" ${window._ktyhState.kpiPeriod === o.key ? 'selected' : ''}>${o.label}</option>`
+    ).join('');
+
+    let deptOptsHtml = prof.perms.canViewAllDepts
+        ? `<option value="ALL" ${deptFilter === 'ALL' ? 'selected' : ''}>🏛️ Toàn Khoa</option>` +
+          Object.values(window.KTYH_DEPARTMENTS).map(d => `<option value="${d.code}" ${deptFilter === d.code ? 'selected' : ''}>${d.short}</option>`).join('')
+        : `<option value="${prof.deptCode}" selected>🔒 ${window.KTYH_DEPARTMENTS[prof.deptCode]?.short || prof.deptCode}</option>`;
+
+    let staffInScope = allStaff.filter(p => prof.perms.canViewAllDepts ? (deptFilter === 'ALL' || p.dept_code === deptFilter) : p.dept_code === prof.deptCode);
+    let staffOptsHtml = `<option value="ALL" ${staffFilter === 'ALL' ? 'selected' : ''}>👥 Tất cả Giảng viên (${staffInScope.length})</option>` +
+        staffInScope.map(p => `<option value="${window._ktyhEsc(p.staff_code)}" ${String(staffFilter).toLowerCase() === String(p.staff_code).toLowerCase() ? 'selected' : ''}>${window._ktyhEsc(p.full_name)}</option>`).join('');
+
+    // Điểm tổng hợp cá nhân nếu là Giảng viên hoặc đang lọc 1 người
+    let sumW = 0, sumWeighted = 0;
+    filtered.forEach(r => { let w = Number(r.weight) || 1; sumWeighted += window.get_kpi_effective_score(r) * w; sumW += w; });
+    let avgFiltered = sumW > 0 ? (sumWeighted / sumW).toFixed(1) : '0.0';
+
+    let cardsHtml = filtered.map(r => {
+        let pMeta = window.KTYH_KPI_PILLARS[r.pillar] || window.KTYH_KPI_PILLARS.task;
+        let sMeta = window.KTYH_KPI_STATUS_META[r.status] || window.KTYH_KPI_STATUS_META.todo;
+        let stObj = staffDict[String(r.staff_code).toLowerCase()];
+        let staffName = stObj ? stObj.full_name : r.staff_code;
+        let deptShort = window.KTYH_DEPARTMENTS[r.dept_code]?.short || r.dept_code;
+        let effScore = window.get_kpi_effective_score(r);
+        let pct = (Number(r.target_value) > 0) ? Math.min(100, Math.round((Number(r.actual_value) / Number(r.target_value)) * 100)) : effScore;
+        let isOverdue = r.deadline && r.deadline < todayIso && !['head_approved', 'dean_approved'].includes(r.status);
+        let fbCount = Array.isArray(r.feedback_history) ? r.feedback_history.length : 0;
+        let isOwner = String(r.staff_code).toLowerCase() === String(prof.staff_code).toLowerCase();
+
+        return `
+        <div class="col-12 col-lg-6">
+            <div class="ktyh-card h-100 d-flex flex-column justify-content-between" style="border-left: 4px solid ${pMeta.color}; ${isOverdue ? 'border-color: rgba(239,68,68,0.6);' : ''}">
+                <div>
+                    <div class="d-flex justify-content-between align-items-start gap-2 mb-1">
+                        <div class="d-flex flex-wrap gap-1 align-items-center">
+                            <span class="badge" style="background:${pMeta.color}22; color:${pMeta.color}; border:1px solid ${pMeta.color}55; font-size:0.64rem;"><i class="bi ${pMeta.icon} me-1"></i>${pMeta.short} (${r.weight}%)</span>
+                            <span class="badge ${sMeta.badge}" style="font-size:0.64rem;"><i class="bi ${sMeta.icon} me-1"></i>${sMeta.label}</span>
+                            ${isOverdue ? `<span class="badge bg-danger" style="font-size:0.64rem;">⚠️ Quá hạn</span>` : ''}
+                        </div>
+                        <span class="fw-bold ${effScore >= 80 ? 'text-success' : (effScore >= 50 ? 'text-info' : 'text-warning')}" style="font-size:0.95rem;">${effScore}đ</span>
+                    </div>
+
+                    <div class="fw-bold text-white mb-1" style="font-size:0.92rem; line-height:1.35;">${window._ktyhEsc(r.title)}</div>
+
+                    <div class="d-flex flex-wrap gap-2 text-white-50 mb-2" style="font-size:0.74rem;">
+                        <span><i class="bi bi-person-fill text-info me-1"></i><b class="text-light">${window._ktyhEsc(staffName)}</b> (${window._ktyhEsc(deptShort)})</span>
+                        <span><i class="bi bi-bullseye text-warning me-1"></i>Đạt: <b class="text-white">${r.actual_value}/${r.target_value} ${window._ktyhEsc(r.unit)}</b></span>
+                        ${r.deadline ? `<span class="${isOverdue ? 'text-danger fw-bold' : ''}"><i class="bi bi-calendar-event me-1"></i>Hạn: ${r.deadline.split('-').reverse().join('/')}</span>` : ''}
+                    </div>
+
+                    <div class="mb-2" style="height:7px; background:#0f172a; border-radius:999px; overflow:hidden; border:1px solid #262b31;">
+                        <div style="width:${pct}%; height:100%; background:${pMeta.color}; transition:width 0.3s;"></div>
+                    </div>
+
+                    ${r.note ? `<div class="text-white-50 small text-truncate mb-1"><i class="bi bi-chat-left-text me-1 text-info"></i>GV: ${window._ktyhEsc(r.note)}</div>` : ''}
+                    ${r.evidence_url ? `<div class="small text-truncate mb-1"><a href="${window._ktyhEsc(r.evidence_url)}" target="_blank" rel="noopener" class="text-success text-decoration-none"><i class="bi bi-link-45deg me-1"></i>Xem link minh chứng</a></div>` : ''}
+                </div>
+
+                <div class="d-flex justify-content-between align-items-center mt-2 pt-2 border-top border-secondary border-opacity-25 flex-wrap gap-1">
+                    <span class="text-white-50" style="font-size:0.7rem;">
+                        <i class="bi bi-chat-dots-fill text-info me-1"></i>${fbCount} trao đổi
+                        ${r.self_score !== null ? ` • Tự chấm: <b class="text-warning">${r.self_score}</b>` : ''}
+                        ${r.head_score !== null ? ` • BM: <b class="text-info">${r.head_score}</b>` : ''}
+                        ${r.dean_score !== null ? ` • Khoa: <b class="text-success">${r.dean_score}</b>` : ''}
+                    </span>
+                    <div class="d-flex gap-1">
+                        <button type="button" class="btn btn-sm ${isOwner ? 'btn-info text-dark' : 'btn-outline-info'} fw-bold py-0 px-2" style="font-size:0.74rem;" onclick="window.open_ktyh_kpi_response_modal(${r.id})">
+                            <i class="bi bi-reply-fill me-1"></i>${isOwner ? 'Phản hồi & Cập nhật' : 'Xem & Duyệt'}
+                        </button>
+                        ${prof.perms.canAssignKpi ? `<button type="button" class="btn btn-sm btn-outline-danger py-0 px-1" style="font-size:0.72rem;" title="Xóa KPI này" onclick="window.delete_ktyh_kpi_record(${r.id})"><i class="bi bi-trash3"></i></button>` : ''}
+                    </div>
+                </div>
+            </div>
+        </div>`;
+    }).join('');
+
+    box.innerHTML = `
+        <!-- Thanh Điều khiển & Giao KPI -->
+        <div class="ktyh-card mb-2 py-2">
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 pb-2 mb-2 border-bottom border-secondary border-opacity-25">
+                <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <span class="fw-bold text-white small text-uppercase"><i class="bi bi-bullseye text-success me-1"></i>QUẢN LÝ KPI (${filtered.length} mục • TB: <span class="text-success">${avgFiltered}đ</span>)</span>
+                    <span id="ktyh_kpi_live_badge">${window._ktyhState.kpiRealtimeStatus === 'LIVE' ? '<span class="badge bg-success"><i class="bi bi-broadcast me-1"></i>LIVE REALTIME</span>' : '<span class="badge bg-secondary">Đang kết nối...</span>'}</span>
+                </div>
+                <div class="d-flex gap-2 flex-wrap">
+                    ${prof.perms.canAssignKpi ? `
+                    <button type="button" class="btn btn-sm btn-success fw-bold px-3" onclick="window.open_ktyh_kpi_assign_modal()">
+                        <i class="bi bi-plus-circle-fill me-1"></i>Giao KPI cho Giảng viên
+                    </button>` : ''}
+                    <button type="button" class="btn btn-sm btn-outline-warning fw-bold px-2" onclick="window.export_ktyh_kpi_excel()">
+                        <i class="bi bi-file-earmark-excel-fill me-1"></i>Xuất Excel KPI
+                    </button>
+                </div>
+            </div>
+            <div class="row g-2 align-items-center">
+                <div class="col-6 col-md-2">
+                    <select class="form-select ktyh-input-sm text-warning" onchange="window.reload_ktyh_kpi_records(this.value)">${periodOptsHtml}</select>
+                </div>
+                ${prof.perms.canAssignKpi ? `
+                <div class="col-6 col-md-2">
+                    <select class="form-select ktyh-input-sm text-info" ${!prof.perms.canViewAllDepts ? 'disabled' : ''} onchange="window._ktyhState.selectedDept=this.value; window._ktyhState.kpiFilterStaff='ALL'; window.render_ktyh_active_view();">${deptOptsHtml}</select>
+                </div>
+                <div class="col-6 col-md-3">
+                    <select class="form-select ktyh-input-sm text-success" onchange="window._ktyhState.kpiFilterStaff=this.value; window.render_ktyh_active_view();">${staffOptsHtml}</select>
+                </div>` : ''}
+                <div class="col-6 col-md-2">
+                    <select class="form-select ktyh-input-sm" onchange="window._ktyhState.kpiFilterStatus=this.value; window.render_ktyh_active_view();">
+                        <option value="ALL"           ${stFilter === 'ALL' ? 'selected' : ''}>Mọi trạng thái</option>
+                        <option value="submitted"     ${stFilter === 'submitted' ? 'selected' : ''}>🔔 GV đã phản hồi</option>
+                        <option value="todo"          ${stFilter === 'todo' ? 'selected' : ''}>Mới giao</option>
+                        <option value="in_progress"   ${stFilter === 'in_progress' ? 'selected' : ''}>Đang làm</option>
+                        <option value="head_approved" ${stFilter === 'head_approved' ? 'selected' : ''}>Bộ môn đã duyệt</option>
+                        <option value="dean_approved" ${stFilter === 'dean_approved' ? 'selected' : ''}>Khoa đã chốt</option>
+                        <option value="rejected"      ${stFilter === 'rejected' ? 'selected' : ''}>Cần bổ sung</option>
+                        <option value="OVERDUE"       ${stFilter === 'OVERDUE' ? 'selected' : ''}>⚠️ Quá hạn</option>
+                    </select>
+                </div>
+                <div class="col-12 col-md-3">
+                    <input type="text" class="form-control ktyh-input-sm" placeholder="Tìm tên KPI, tên GV..." value="${window._ktyhEsc(q)}" oninput="window._ktyhState.searchQuery=this.value; window.render_ktyh_active_view();">
+                </div>
+            </div>
+        </div>
+
+        <!-- Danh sách thẻ KPI -->
+        <div class="row g-2">
+            ${cardsHtml || `<div class="col-12"><div class="ktyh-card text-center py-5 text-white-50">
+                <i class="bi bi-bullseye fs-1 d-block mb-2 opacity-50"></i>
+                Chưa có đầu việc KPI nào trong kỳ <b>${window._ktyhEsc(window._ktyhState.kpiPeriod)}</b>.
+                ${prof.perms.canAssignKpi ? '<div class="mt-2"><button class="btn btn-sm btn-success fw-bold" onclick="window.open_ktyh_kpi_assign_modal()"><i class="bi bi-plus-lg me-1"></i>Giao KPI đầu tiên ngay</button></div>' : ''}
+            </div></div>`}
+        </div>
+    `;
+};
+
+// ➕ MODAL GIAO KPI CHO TOÀN THỂ GIẢNG VIÊN / BỘ MÔN / CÁ NHÂN (LÃNH ĐẠO KHOA & BỘ MÔN)
+window.open_ktyh_kpi_assign_modal = function() {
+    let prof = window.get_current_ktyh_profile();
+    if (!prof.perms.canAssignKpi) return window.show_toast("⚠️ Bạn không có quyền giao KPI!", true);
+
+    let subId = 'ktyh_kpi_assign_modal';
+    document.getElementById(subId)?.remove();
+
+    let allStaff = window._ktyhState.profilesList || [];
+    let catalog = window._ktyhState.kpiCatalog || [];
+    let canAll = prof.perms.canViewAllDepts;
+    let initDept = canAll ? 'ALL' : prof.deptCode;
+
+    let periodOpts = window.get_kpi_period_options().map(o =>
+        `<option value="${o.key}" data-type="${o.type}" ${window._ktyhState.kpiPeriod === o.key ? 'selected' : ''}>${o.label}</option>`
+    ).join('');
+
+    let deptOpts = canAll
+        ? `<option value="ALL">🏛️ Toàn thể Giảng viên / Cán bộ toàn Khoa (${allStaff.length})</option>` +
+          Object.values(window.KTYH_DEPARTMENTS).map(d => {
+              let cnt = allStaff.filter(x => x.dept_code === d.code).length;
+              return `<option value="${d.code}">🔬 Toàn thể ${d.name} (${cnt} người)</option>`;
+          }).join('')
+        : `<option value="${prof.deptCode}">🔬 Toàn thể ${prof.deptName} (${allStaff.filter(x => x.dept_code === prof.deptCode).length} người)</option>`;
+
+    let catOpts = `<option value="">-- Nhập KPI / Đầu việc tùy chỉnh --</option>` +
+        catalog.map(c => `<option value="${c.id}">[${window.KTYH_KPI_PILLARS[c.pillar]?.short || c.pillar}] ${window._ktyhEsc(c.title)} (${c.weight}%)</option>`).join('');
+
+    let defDeadline = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
+
+    let html = `
+    <style>
+        #${subId}, #${subId} * { scrollbar-width: none !important; -ms-overflow-style: none !important; -webkit-overflow-scrolling: touch !important; }
+        #${subId}::-webkit-scrollbar, #${subId} *::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
+    </style>
+    <div id="${subId}" class="position-fixed top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center p-2 p-md-3" style="background: rgba(0,0,0,0.86); z-index: 9999999; height: 100dvh; overflow: hidden;">
+        <div class="ktyh-card w-100 d-flex flex-column" style="max-width: 780px; max-height: 94dvh; background: #1a1d20; border: 1px solid #10b981;">
+            <div class="d-flex justify-content-between align-items-center pb-2 mb-2 border-bottom border-secondary flex-shrink-0">
+                <h6 class="fw-bold text-success mb-0 text-uppercase"><i class="bi bi-bullseye me-1"></i> TẠO &amp; GIAO KPI CHO GIẢNG VIÊN TRỰC THUỘC</h6>
+                <button type="button" class="btn-close btn-close-white" onclick="document.getElementById('${subId}').remove()"></button>
+            </div>
+
+            <div class="flex-grow-1 overflow-auto pe-1" style="min-height: 0; overscroll-behavior: contain; touch-action: pan-y;">
+                <div class="row g-2 mb-2">
+                    <div class="col-6 col-md-4">
+                        <label class="text-white-50 fw-bold" style="font-size:0.7rem;">Kỳ đánh giá *</label>
+                        <select id="kpi_new_period" class="form-select ktyh-input-sm text-warning">${periodOpts}</select>
+                    </div>
+                    <div class="col-6 col-md-8">
+                        <label class="text-white-50 fw-bold" style="font-size:0.7rem;">Phạm vi giao KPI *</label>
+                        <select id="kpi_new_scope_dept" class="form-select ktyh-input-sm text-info" onchange="window.render_kpi_assign_staff_checklist()">${deptOpts}</select>
+                    </div>
+                </div>
+
+                <!-- Chọn mẫu KPI có sẵn hoặc nhập mới -->
+                <div class="p-2 px-3 rounded-3 mb-2" style="background:#121417; border:1px solid #2b3035;">
+                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-1 mb-2">
+                        <label class="text-info fw-bold small mb-0"><i class="bi bi-stars me-1"></i>Chọn nhanh từ Danh mục KPI chuẩn (tùy chọn)</label>
+                        ${catalog.length > 0 ? `<button type="button" class="btn btn-sm btn-outline-warning py-0 px-2 fw-bold" style="font-size:0.7rem;" onclick="window.submit_ktyh_kpi_assign_full_catalog()">⚡ Giao trọn bộ ${catalog.length} tiêu chí chuẩn</button>` : ''}
+                    </div>
+                    <select id="kpi_new_catalog_id" class="form-select ktyh-input-sm mb-2" onchange="window.apply_kpi_catalog_template(this.value)">${catOpts}</select>
+
+                    <div class="row g-2">
+                        <div class="col-12">
+                            <label class="text-white-50 fw-bold" style="font-size:0.7rem;">Tên tiêu chí / Nhiệm vụ KPI *</label>
+                            <input type="text" id="kpi_new_title" class="form-control ktyh-input-sm" placeholder="VD: Biên soạn 30 câu hỏi trắc nghiệm học phần Vi sinh 2...">
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="text-white-50 fw-bold" style="font-size:0.7rem;">Trụ cột</label>
+                            <select id="kpi_new_pillar" class="form-select ktyh-input-sm">
+                                <option value="teaching">Giảng dạy &amp; Khảo thí</option>
+                                <option value="research">NCKH &amp; Chuyên môn</option>
+                                <option value="discipline">Kỷ luật &amp; Chấm công</option>
+                                <option value="task" selected>Nhiệm vụ giao việc</option>
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <label class="text-white-50 fw-bold" style="font-size:0.7rem;">Trọng số (%)</label>
+                            <input type="number" id="kpi_new_weight" class="form-control ktyh-input-sm text-center" value="15" min="1" max="100">
+                        </div>
+                        <div class="col-4 col-md-2">
+                            <label class="text-white-50 fw-bold" style="font-size:0.7rem;">Chỉ tiêu</label>
+                            <input type="number" id="kpi_new_target" class="form-control ktyh-input-sm text-center" value="100" min="1">
+                        </div>
+                        <div class="col-4 col-md-2">
+                            <label class="text-white-50 fw-bold" style="font-size:0.7rem;">Đơn vị</label>
+                            <input type="text" id="kpi_new_unit" class="form-control ktyh-input-sm" value="%">
+                        </div>
+                        <div class="col-4 col-md-3">
+                            <label class="text-white-50 fw-bold" style="font-size:0.7rem;">Hạn chót (Deadline)</label>
+                            <input type="date" id="kpi_new_deadline" class="form-control ktyh-input-sm text-warning" value="${defDeadline}">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Danh sách tick chọn Giảng viên (Mặc định tick toàn bộ trực thuộc) -->
+                <div class="p-2 px-3 rounded-3" style="background:#121417; border:1px solid #2b3035;">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <label class="text-warning fw-bold small mb-0"><i class="bi bi-people-fill me-1"></i>Danh sách Giảng viên nhận KPI (<span id="kpi_assign_selected_cnt">0</span> người)</label>
+                        <div class="d-flex gap-1">
+                            <button type="button" class="btn btn-sm btn-outline-success py-0 px-2" style="font-size:0.68rem;" onclick="window.toggle_all_kpi_staff_checks(true)">Chọn tất cả</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" style="font-size:0.68rem;" onclick="window.toggle_all_kpi_staff_checks(false)">Bỏ chọn</button>
+                        </div>
+                    </div>
+                    <div id="kpi_assign_staff_checklist" class="row g-1" style="max-height: 210px; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y;"></div>
+                </div>
+            </div>
+
+            <div class="d-flex justify-content-end gap-2 pt-2 mt-2 border-top border-secondary flex-shrink-0">
+                <button type="button" class="btn btn-sm btn-secondary fw-bold px-3" onclick="document.getElementById('${subId}').remove()">Hủy</button>
+                <button type="button" id="btn_submit_kpi_assign" class="btn btn-sm btn-success fw-bold px-4" onclick="window.submit_ktyh_kpi_assign()">
+                    <i class="bi bi-send-fill me-1"></i>Phát hành KPI ngay (Realtime)
+                </button>
+            </div>
+        </div>
+    </div>`;
+
+    document.body.insertAdjacentHTML('beforeend', html);
+    window.render_kpi_assign_staff_checklist(initDept);
+};
+
+window.render_kpi_assign_staff_checklist = function(forceDept) {
+    let box = document.getElementById('kpi_assign_staff_checklist');
+    if (!box) return;
+    let dept = forceDept || document.getElementById('kpi_new_scope_dept')?.value || 'ALL';
+    let list = (window._ktyhState.profilesList || []).filter(p => dept === 'ALL' || p.dept_code === dept);
+
+    box.innerHTML = list.map(p => `
+        <div class="col-12 col-sm-6 col-md-4">
+            <label class="d-flex align-items-center gap-2 p-1 px-2 rounded-2 text-white" style="background:#181b1f; border:1px solid #2b3035; font-size:0.75rem; cursor:pointer;">
+                <input type="checkbox" class="form-check-input m-0 kpi-staff-chk" value="${window._ktyhEsc(p.staff_code)}" data-dept="${window._ktyhEsc(p.dept_code)}" checked onchange="window.update_kpi_assign_count()">
+                <span class="text-truncate flex-grow-1">${window._ktyhEsc(p.full_name)}</span>
+                <span class="badge bg-dark text-white-50" style="font-size:0.6rem;">${window.KTYH_DEPARTMENTS[p.dept_code]?.short || p.dept_code}</span>
+            </label>
+        </div>
+    `).join('') || '<div class="col-12 text-white-50 small py-2 text-center">Không có giảng viên trong đơn vị này.</div>';
+    window.update_kpi_assign_count();
+};
+
+window.toggle_all_kpi_staff_checks = function(checked) {
+    document.querySelectorAll('.kpi-staff-chk').forEach(el => { el.checked = checked; });
+    window.update_kpi_assign_count();
+};
+
+window.update_kpi_assign_count = function() {
+    let cnt = document.querySelectorAll('.kpi-staff-chk:checked').length;
+    let el = document.getElementById('kpi_assign_selected_cnt');
+    if (el) el.innerText = cnt;
+};
+
+window.apply_kpi_catalog_template = function(catId) {
+    let c = (window._ktyhState.kpiCatalog || []).find(x => String(x.id) === String(catId));
+    if (!c) return;
+    if (document.getElementById('kpi_new_title')) document.getElementById('kpi_new_title').value = c.title;
+    if (document.getElementById('kpi_new_pillar')) document.getElementById('kpi_new_pillar').value = c.pillar;
+    if (document.getElementById('kpi_new_weight')) document.getElementById('kpi_new_weight').value = c.weight;
+    if (document.getElementById('kpi_new_target')) document.getElementById('kpi_new_target').value = c.default_target;
+    if (document.getElementById('kpi_new_unit')) document.getElementById('kpi_new_unit').value = c.unit;
+};
+
+window.submit_ktyh_kpi_assign = async function() {
+    let prof = window.get_current_ktyh_profile();
+    let title = (document.getElementById('kpi_new_title')?.value || '').trim();
+    if (!title) return window.show_toast("⚠️ Vui lòng nhập Tên tiêu chí / Nhiệm vụ KPI!", true);
+
+    let selectedChecks = Array.from(document.querySelectorAll('.kpi-staff-chk:checked'));
+    if (selectedChecks.length === 0) return window.show_toast("⚠️ Vui lòng chọn ít nhất 1 giảng viên!", true);
+
+    let periodEl = document.getElementById('kpi_new_period');
+    let periodKey = periodEl?.value || window._ktyhState.kpiPeriod;
+    let periodType = periodEl?.selectedOptions?.[0]?.getAttribute('data-type') || 'quarter';
+    let catIdRaw = document.getElementById('kpi_new_catalog_id')?.value || '';
+
+    let baseRow = {
+        period_type: periodType,
+        period_key: periodKey,
+        catalog_id: catIdRaw ? Number(catIdRaw) : null,
+        pillar: document.getElementById('kpi_new_pillar')?.value || 'task',
+        title: title,
+        weight: Number(document.getElementById('kpi_new_weight')?.value) || 10,
+        unit: (document.getElementById('kpi_new_unit')?.value || '%').trim(),
+        target_value: Number(document.getElementById('kpi_new_target')?.value) || 100,
+        actual_value: 0,
+        deadline: document.getElementById('kpi_new_deadline')?.value || null,
+        assigned_by: prof.staff_code,
+        status: 'todo',
+        feedback_history: [{
+            sender_code: prof.staff_code,
+            sender_name: prof.full_name,
+            sender_role: window.KTYH_ROLE_META[prof.activeRole]?.short || 'Lãnh đạo',
+            text: `Đã giao KPI "${title}" (Chỉ tiêu: ${document.getElementById('kpi_new_target')?.value || 100} ${document.getElementById('kpi_new_unit')?.value || '%'}).`,
+            at: new Date().toISOString()
+        }]
+    };
+
+    let payloads = selectedChecks.map(chk => Object.assign({}, baseRow, {
+        staff_code: chk.value,
+        dept_code: chk.getAttribute('data-dept') || prof.deptCode
+    }));
+
+    let btn = document.getElementById('btn_submit_kpi_assign');
+    if (btn) { btn.disabled = true; btn.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span>Đang phát hành...`; }
+
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        const { error } = await clientDb.from('ktyh_kpi_records').insert(payloads);
+        if (error) throw error;
+
+        window._ktyhState.kpiPeriod = periodKey;
+        document.getElementById('ktyh_kpi_assign_modal')?.remove();
+        await window.reload_ktyh_kpi_records(periodKey);
+        window.show_toast(`✅ Đã phát hành KPI cho ${payloads.length} giảng viên!`);
+    } catch (e) {
+        window.show_toast("❌ Lỗi giao KPI: " + e.message, true);
+        if (btn) { btn.disabled = false; btn.innerHTML = `<i class="bi bi-send-fill me-1"></i>Phát hành KPI ngay (Realtime)`; }
+    }
+};
+
+// ⚡ Giao trọn bộ 8 tiêu chí chuẩn cho tất cả giảng viên đang được tick chọn
+window.submit_ktyh_kpi_assign_full_catalog = async function() {
+    let prof = window.get_current_ktyh_profile();
+    let catalog = window._ktyhState.kpiCatalog || [];
+    let selectedChecks = Array.from(document.querySelectorAll('.kpi-staff-chk:checked'));
+    if (catalog.length === 0 || selectedChecks.length === 0) return window.show_toast("⚠️ Chưa chọn giảng viên hoặc danh mục chuẩn trống!", true);
+    if (!confirm(`Giao trọn bộ ${catalog.length} tiêu chí KPI chuẩn cho ${selectedChecks.length} giảng viên đang chọn (${catalog.length * selectedChecks.length} đầu việc)?`)) return;
+
+    let periodEl = document.getElementById('kpi_new_period');
+    let periodKey = periodEl?.value || window._ktyhState.kpiPeriod;
+    let periodType = periodEl?.selectedOptions?.[0]?.getAttribute('data-type') || 'quarter';
+    let deadline = document.getElementById('kpi_new_deadline')?.value || null;
+
+    let payloads = [];
+    selectedChecks.forEach(chk => {
+        catalog.forEach(c => {
+            payloads.push({
+                period_type: periodType, period_key: periodKey,
+                staff_code: chk.value, dept_code: chk.getAttribute('data-dept') || prof.deptCode,
+                catalog_id: c.id, pillar: c.pillar, title: c.title,
+                weight: Number(c.weight) || 10, unit: c.unit || '%',
+                target_value: Number(c.default_target) || 100, actual_value: 0,
+                deadline: deadline, assigned_by: prof.staff_code, status: 'todo',
+                feedback_history: [{
+                    sender_code: prof.staff_code, sender_name: prof.full_name,
+                    sender_role: window.KTYH_ROLE_META[prof.activeRole]?.short || 'Lãnh đạo',
+                    text: `Khởi tạo bộ KPI chuẩn kỳ ${periodKey}.`, at: new Date().toISOString()
+                }]
+            });
+        });
+    });
+
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        const { error } = await clientDb.from('ktyh_kpi_records').insert(payloads);
+        if (error) throw error;
+        document.getElementById('ktyh_kpi_assign_modal')?.remove();
+        await window.reload_ktyh_kpi_records(periodKey);
+        window.show_toast(`✅ Đã khởi tạo ${payloads.length} đầu việc KPI chuẩn cho ${selectedChecks.length} giảng viên!`);
+    } catch (e) {
+        window.show_toast("❌ Lỗi giao bộ KPI: " + e.message, true);
+    }
+};
+
+// 💬 MODAL PHẢN HỒI THỜI GIAN THỰC (GIẢNG VIÊN BÁO CÁO & LÃNH ĐẠO THẨM ĐỊNH TRÊN CÙNG LUỒNG LIVE)
+window.open_ktyh_kpi_response_modal = function(kpiId) {
+    let rec = (window._ktyhState.kpiRecords || []).find(x => String(x.id) === String(kpiId));
+    if (!rec) return;
+    let prof = window.get_current_ktyh_profile();
+    let isOwner = String(rec.staff_code).toLowerCase() === String(prof.staff_code).toLowerCase();
+    let canApprove = prof.perms.canApproveKpi && (!isOwner || prof.perms.isAdmin || prof.activeRole === 'ktyh_dean');
+    let staffObj = (window._ktyhState.profilesList || []).find(p => String(p.staff_code).toLowerCase() === String(rec.staff_code).toLowerCase());
+    let staffName = staffObj ? staffObj.full_name : rec.staff_code;
+
+    window._ktyhState.activeResponseKpiId = rec.id;
+    let subId = 'ktyh_kpi_response_modal';
+    document.getElementById(subId)?.remove();
+
+    let html = `
+    <style>
+        #${subId}, #${subId} * { scrollbar-width: none !important; -ms-overflow-style: none !important; -webkit-overflow-scrolling: touch !important; }
+        #${subId}::-webkit-scrollbar, #${subId} *::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
+    </style>
+    <div id="${subId}" class="position-fixed top-0 start-0 w-100 h-100 d-flex align-items-center justify-content-center p-2 p-md-3" style="background: rgba(0,0,0,0.88); z-index: 9999999; height: 100dvh; overflow: hidden;">
+        <div class="ktyh-card w-100 d-flex flex-column" style="max-width: 780px; max-height: 94dvh; background: #1a1d20; border: 1px solid #38bdf8;">
+            <div class="d-flex justify-content-between align-items-center pb-2 mb-2 border-bottom border-secondary flex-shrink-0">
+                <div class="text-truncate pe-2">
+                    <span class="badge bg-success me-1"><i class="bi bi-broadcast"></i> LIVE</span>
+                    <span class="fw-bold text-info text-uppercase" style="font-size:0.9rem;">${window._ktyhEsc(rec.title)}</span>
+                </div>
+                <button type="button" class="btn-close btn-close-white" onclick="window._ktyhState.activeResponseKpiId=null; document.getElementById('${subId}').remove();"></button>
+            </div>
+
+            <div class="flex-grow-1 overflow-auto pe-1" style="min-height: 0; overscroll-behavior: contain; touch-action: pan-y;">
+                <div class="small text-white-50 mb-2">
+                    Cán bộ thực hiện: <b class="text-white">${window._ktyhEsc(staffName)}</b> • Chỉ tiêu: <b class="text-warning">${rec.target_value} ${window._ktyhEsc(rec.unit)}</b> • Trọng số: <b class="text-info">${rec.weight}%</b>
+                    ${rec.deadline ? ` • Hạn: <b class="text-danger">${rec.deadline.split('-').reverse().join('/')}</b>` : ''}
+                </div>
+
+                <!-- Khu vực Giảng viên cập nhật kết quả & minh chứng -->
+                <div class="p-2 px-3 rounded-3 mb-2" style="background:#121417; border:1px solid #2b3035;">
+                    <div class="fw-bold text-info small text-uppercase mb-2"><i class="bi bi-pencil-square me-1"></i>1. Kết quả thực hiện &amp; Minh chứng</div>
+                    <div class="row g-2">
+                        <div class="col-4">
+                            <label class="text-white-50" style="font-size:0.68rem;">Thực đạt (${window._ktyhEsc(rec.unit)})</label>
+                            <input type="number" id="kpi_resp_actual" class="form-control ktyh-input-sm text-center text-success" value="${rec.actual_value ?? 0}" ${!isOwner && !prof.perms.isAdmin ? 'readonly' : ''}>
+                        </div>
+                        <div class="col-4">
+                            <label class="text-white-50" style="font-size:0.68rem;">Tự chấm (0-100)</label>
+                            <input type="number" id="kpi_resp_self_score" class="form-control ktyh-input-sm text-center text-warning" min="0" max="100" value="${rec.self_score ?? ''}" placeholder="0-100" ${!isOwner && !prof.perms.isAdmin ? 'readonly' : ''}>
+                        </div>
+                        <div class="col-4">
+                            <label class="text-white-50" style="font-size:0.68rem;">Trạng thái báo cáo</label>
+                            <select id="kpi_resp_status" class="form-select ktyh-input-sm" ${!isOwner && !prof.perms.isAdmin ? 'disabled' : ''}>
+                                <option value="in_progress" ${rec.status === 'in_progress' ? 'selected' : ''}>Đang thực hiện</option>
+                                <option value="submitted"   ${['submitted', 'todo', 'rejected'].includes(rec.status) ? 'selected' : ''}>Gửi báo cáo duyệt</option>
+                            </select>
+                        </div>
+                        <div class="col-12">
+                            <label class="text-white-50" style="font-size:0.68rem;">Link minh chứng (Google Drive / PDF / Minh chứng ảnh)</label>
+                            <input type="url" id="kpi_resp_evidence" class="form-control ktyh-input-sm" placeholder="https://drive.google.com/..." value="${window._ktyhEsc(rec.evidence_url || '')}" ${!isOwner && !prof.perms.isAdmin ? 'readonly' : ''}>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Khu vực Lãnh đạo Bộ môn / Khoa chấm điểm & phê duyệt -->
+                ${canApprove ? `
+                <div class="p-2 px-3 rounded-3 mb-2" style="background: rgba(16,185,129,0.08); border:1px solid rgba(16,185,129,0.4);">
+                    <div class="fw-bold text-success small text-uppercase mb-2"><i class="bi bi-patch-check-fill me-1"></i>2. Thẩm định &amp; Chốt điểm (${prof.activeRole === 'ktyh_head' ? 'Cấp Bộ môn' : 'Cấp Khoa'})</div>
+                    <div class="row g-2 align-items-end">
+                        <div class="col-5 col-md-3">
+                            <label class="text-white-50" style="font-size:0.68rem;">Điểm duyệt (0-100)</label>
+                            <input type="number" id="kpi_resp_leader_score" class="form-control ktyh-input-sm text-center text-success fw-bold" min="0" max="100" value="${prof.activeRole === 'ktyh_head' ? (rec.head_score ?? rec.self_score ?? '') : (rec.dean_score ?? rec.head_score ?? rec.self_score ?? '')}">
+                        </div>
+                        <div class="col-7 col-md-9 d-flex gap-1 flex-wrap">
+                            <button type="button" class="btn btn-sm btn-success fw-bold flex-grow-1" onclick="window.save_ktyh_kpi_response(${rec.id}, '${prof.activeRole === 'ktyh_head' ? 'head_approved' : 'dean_approved'}')">
+                                <i class="bi bi-check-circle-fill me-1"></i>${prof.activeRole === 'ktyh_head' ? 'Bộ môn Duyệt' : 'Khoa Chốt điểm'}
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-danger fw-bold" onclick="window.save_ktyh_kpi_response(${rec.id}, 'rejected')">
+                                <i class="bi bi-arrow-counterclockwise me-1"></i>Yêu cầu bổ sung
+                            </button>
+                        </div>
+                    </div>
+                </div>` : ''}
+
+                <!-- Luồng phản hồi & trao đổi trực tiếp Realtime -->
+                <div class="p-2 px-3 rounded-3" style="background:#121417; border:1px solid #2b3035;">
+                    <div class="fw-bold text-warning small text-uppercase mb-2"><i class="bi bi-chat-dots-fill me-1"></i>Luồng phản hồi thời gian thực</div>
+                    <div id="kpi_live_feedback_thread" class="d-flex flex-column gap-2 mb-2" style="max-height: 200px; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y;"></div>
+                    <div class="d-flex gap-2">
+                        <input type="text" id="kpi_resp_message" class="form-control ktyh-input-sm flex-grow-1" placeholder="Nhập phản hồi, giải trình hoặc chỉ đạo trực tiếp..." onkeydown="if(event.key==='Enter'){ event.preventDefault(); window.save_ktyh_kpi_response(${rec.id}, null); }">
+                        <button type="button" class="btn btn-sm btn-info fw-bold text-dark px-3" onclick="window.save_ktyh_kpi_response(${rec.id}, null)">
+                            <i class="bi bi-send-fill me-1"></i>Gửi
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>`;
+
+    document.body.insertAdjacentHTML('beforeend', html);
+    window.refresh_kpi_feedback_thread_dom(rec);
+};
+
+window.refresh_kpi_feedback_thread_dom = function(rec) {
+    let box = document.getElementById('kpi_live_feedback_thread');
+    if (!box) return;
+    let prof = window.get_current_ktyh_profile();
+    let hist = Array.isArray(rec.feedback_history) ? rec.feedback_history : [];
+    if (hist.length === 0) {
+        box.innerHTML = `<div class="text-white-50 small text-center py-2">Chưa có trao đổi nào. Hãy gửi phản hồi đầu tiên!</div>`;
+        return;
+    }
+    box.innerHTML = hist.map(item => {
+        let isMe = String(item.sender_code || '').toLowerCase() === String(prof.staff_code).toLowerCase();
+        let timeStr = item.at ? new Date(item.at).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' }) : '';
+        return `
+        <div class="p-2 rounded-3 ${isMe ? 'ms-auto' : 'me-auto'}" style="max-width:88%; background:${isMe ? 'rgba(14,165,233,0.16)' : '#1e242b'}; border:1px solid ${isMe ? 'rgba(56,189,248,0.45)' : '#2b3035'};">
+            <div class="d-flex justify-content-between gap-2 mb-1" style="font-size:0.68rem;">
+                <b class="${isMe ? 'text-info' : 'text-warning'}">${window._ktyhEsc(item.sender_name || item.sender_code)} (${window._ktyhEsc(item.sender_role || '')})</b>
+                <span class="text-white-50">${timeStr}</span>
+            </div>
+            <div class="text-white" style="font-size:0.8rem; line-height:1.4;">${window._ktyhEsc(item.text || '')}</div>
+        </div>`;
+    }).join('');
+    box.scrollTop = box.scrollHeight;
+};
+
+window.save_ktyh_kpi_response = async function(kpiId, forceLeaderStatus = null) {
+    let rec = (window._ktyhState.kpiRecords || []).find(x => String(x.id) === String(kpiId));
+    if (!rec) return;
+    let prof = window.get_current_ktyh_profile();
+    let isOwner = String(rec.staff_code).toLowerCase() === String(prof.staff_code).toLowerCase();
+    let msgInput = document.getElementById('kpi_resp_message');
+    let msgText = (msgInput?.value || '').trim();
+
+    let hist = Array.isArray(rec.feedback_history) ? [...rec.feedback_history] : [];
+    let patch = {};
+
+    if (isOwner || prof.perms.isAdmin) {
+        let actVal = document.getElementById('kpi_resp_actual')?.value;
+        let selfVal = document.getElementById('kpi_resp_self_score')?.value;
+        let evVal = (document.getElementById('kpi_resp_evidence')?.value || '').trim();
+        let stVal = document.getElementById('kpi_resp_status')?.value || 'submitted';
+
+        if (actVal !== undefined && actVal !== '') patch.actual_value = Number(actVal);
+        if (selfVal !== undefined && selfVal !== '') patch.self_score = Math.max(0, Math.min(100, Number(selfVal)));
+        patch.evidence_url = evVal;
+        if (!forceLeaderStatus) patch.status = stVal;
+        if (msgText) patch.note = msgText;
+    }
+
+    if (forceLeaderStatus && prof.perms.canApproveKpi) {
+        let lScoreRaw = document.getElementById('kpi_resp_leader_score')?.value;
+        let lScore = (lScoreRaw !== undefined && lScoreRaw !== '') ? Math.max(0, Math.min(100, Number(lScoreRaw))) : null;
+        patch.status = forceLeaderStatus;
+        if (prof.activeRole === 'ktyh_head') {
+            if (lScore !== null) patch.head_score = lScore;
+            if (msgText) patch.head_note = msgText;
+        } else {
+            if (lScore !== null) patch.dean_score = lScore;
+            if (msgText) patch.dean_note = msgText;
+        }
+    }
+
+    let autoMsg = msgText;
+    if (!autoMsg && forceLeaderStatus) {
+        autoMsg = `Chuyển trạng thái: ${window.KTYH_KPI_STATUS_META[forceLeaderStatus]?.label || forceLeaderStatus}` +
+            (document.getElementById('kpi_resp_leader_score')?.value ? ` (Điểm: ${document.getElementById('kpi_resp_leader_score').value}/100)` : '');
+    } else if (!autoMsg && isOwner) {
+        autoMsg = `Cập nhật thực đạt: ${patch.actual_value ?? rec.actual_value}/${rec.target_value} ${rec.unit}` +
+            (patch.self_score !== undefined ? `, Tự chấm: ${patch.self_score}/100` : '');
+    }
+
+    if (autoMsg) {
+        hist.push({
+            sender_code: prof.staff_code,
+            sender_name: prof.full_name,
+            sender_role: window.KTYH_ROLE_META[prof.activeRole]?.short || 'Cán bộ',
+            text: autoMsg,
+            at: new Date().toISOString()
+        });
+        patch.feedback_history = hist;
+    }
+
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        const { data: updated, error } = await clientDb
+            .from('ktyh_kpi_records')
+            .update(patch)
+            .eq('id', rec.id)
+            .select()
+            .single();
+        if (error) throw error;
+
+        let idx = window._ktyhState.kpiRecords.findIndex(x => String(x.id) === String(rec.id));
+        if (idx > -1 && updated) window._ktyhState.kpiRecords[idx] = updated;
+        if (msgInput) msgInput.value = '';
+        if (updated) window.refresh_kpi_feedback_thread_dom(updated);
+        window.render_ktyh_active_view();
+        window.show_toast("✅ Đã gửi phản hồi & đồng bộ Realtime!");
+    } catch (e) {
+        window.show_toast("❌ Lỗi cập nhật KPI: " + e.message, true);
+    }
+};
+
+window.delete_ktyh_kpi_record = async function(kpiId) {
+    if (!confirm("Xóa đầu việc KPI này?")) return;
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        const { error } = await clientDb.from('ktyh_kpi_records').delete().eq('id', kpiId);
+        if (error) throw error;
+        window._ktyhState.kpiRecords = (window._ktyhState.kpiRecords || []).filter(x => String(x.id) !== String(kpiId));
+        window.render_ktyh_active_view();
+        window.show_toast("🗑️ Đã xóa KPI!");
+    } catch (e) {
+        window.show_toast("❌ Lỗi xóa KPI: " + e.message, true);
+    }
+};
+
+// 📥 XUẤT EXCEL BÁO CÁO KPI (2 SHEET: TỔNG HỢP THEO GIẢNG VIÊN & CHI TIẾT ĐẦU VIỆC)
+window.export_ktyh_kpi_excel = function() {
+    if (typeof XLSX === 'undefined') return window.show_toast("⚠️ Thư viện Excel chưa sẵn sàng!", true);
+    let prof = window.get_current_ktyh_profile();
+    let recs = window.get_scoped_kpi_records(prof);
+    if (recs.length === 0) return window.show_toast("⚠️ Chưa có dữ liệu KPI trong kỳ này để xuất!", true);
+
+    let staffDict = {};
+    (window._ktyhState.profilesList || []).forEach(p => { staffDict[String(p.staff_code).toLowerCase()] = p; });
+
+    // Sheet 1: Tổng hợp điểm KPI từng giảng viên
+    let byStaff = {};
+    recs.forEach(r => {
+        let k = String(r.staff_code).toLowerCase();
+        if (!byStaff[k]) byStaff[k] = { code: r.staff_code, dept: r.dept_code, total: 0, approved: 0, wSum: 0, scoreSum: 0 };
+        let w = Number(r.weight) || 1;
+        byStaff[k].total++;
+        if (['head_approved', 'dean_approved'].includes(r.status)) byStaff[k].approved++;
+        byStaff[k].wSum += w;
+        byStaff[k].scoreSum += window.get_kpi_effective_score(r) * w;
+    });
+
+    let summaryRows = Object.values(byStaff).map((item, i) => {
+        let st = staffDict[String(item.code).toLowerCase()];
+        let finalScore = item.wSum > 0 ? Number((item.scoreSum / item.wSum).toFixed(1)) : 0;
+        let rank = finalScore >= 90 ? 'Hoàn thành xuất sắc' : (finalScore >= 75 ? 'Hoàn thành tốt' : (finalScore >= 50 ? 'Hoàn thành' : 'Chưa đạt'));
+        return {
+            "STT": i + 1,
+            "Mã CB": item.code,
+            "Họ và tên": st ? st.full_name : item.code,
+            "Bộ môn": window.KTYH_DEPARTMENTS[item.dept]?.name || item.dept,
+            "Kỳ đánh giá": window._ktyhState.kpiPeriod,
+            "Số KPI giao": item.total,
+            "Đã duyệt": item.approved,
+            "Điểm KPI (100)": finalScore,
+            "Xếp loại": rank
+        };
+    });
+
+    // Sheet 2: Chi tiết từng đầu việc KPI
+    let detailRows = recs.map((r, i) => {
+        let st = staffDict[String(r.staff_code).toLowerCase()];
+        return {
+            "STT": i + 1,
+            "Kỳ": r.period_key,
+            "Mã CB": r.staff_code,
+            "Họ và tên": st ? st.full_name : r.staff_code,
+            "Bộ môn": window.KTYH_DEPARTMENTS[r.dept_code]?.short || r.dept_code,
+            "Trụ cột": window.KTYH_KPI_PILLARS[r.pillar]?.label || r.pillar,
+            "Tên tiêu chí / Nhiệm vụ KPI": r.title,
+            "Trọng số (%)": r.weight,
+            "Chỉ tiêu": r.target_value,
+            "Thực đạt": r.actual_value,
+            "Đơn vị": r.unit,
+            "Tự chấm": r.self_score ?? '',
+            "BM duyệt": r.head_score ?? '',
+            "Khoa chốt": r.dean_score ?? '',
+            "Hạn chót": r.deadline || '',
+            "Trạng thái": window.KTYH_KPI_STATUS_META[r.status]?.label || r.status,
+            "Link minh chứng": r.evidence_url || '',
+            "Phản hồi mới nhất": r.note || ''
+        };
+    });
+
+    const wb = XLSX.utils.book_new();
+    const ws1 = XLSX.utils.json_to_sheet(summaryRows);
+    ws1['!cols'] = [{ wch: 5 }, { wch: 14 }, { wch: 26 }, { wch: 26 }, { wch: 12 }, { wch: 12 }, { wch: 10 }, { wch: 14 }, { wch: 22 }];
+    XLSX.utils.book_append_sheet(wb, ws1, "TongHop_KPI");
+
+    const ws2 = XLSX.utils.json_to_sheet(detailRows);
+    ws2['!cols'] = [{ wch: 5 }, { wch: 10 }, { wch: 14 }, { wch: 24 }, { wch: 14 }, { wch: 20 }, { wch: 36 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 16 }, { wch: 28 }, { wch: 30 }];
+    XLSX.utils.book_append_sheet(wb, ws2, "ChiTiet_KPI");
+
+    XLSX.writeFile(wb, `Bao_Cao_KPI_KTYH_${window._ktyhState.kpiPeriod}.xlsx`);
+    window.show_toast(`✅ Đã xuất Báo cáo KPI (${summaryRows.length} cán bộ, ${detailRows.length} đầu việc)!`);
+};
+// =========================================================================
+// 🚀 ĐIỀU HƯỚNG THEO SỰ KIỆN ĐĂNG NHẬP / ĐĂNG XUẤT (KHÔNG DÙNG setInterval)
+// =========================================================================
+(function initKtyhEventLoginRouter() {
+    if (window._ktyhEventRouterReady) return;
+    window._ktyhEventRouterReady = true;
 
     let lastRoutedSignature = '';
-    const KTYH_AUTO_OPEN_ROLES = ['ktyh_dean', 'ktyh_head', 'ktyh_academic', 'ktyh_specialist'];
+    // Chỉ tự mở thẳng Cổng KTYH cho Chuyên viên hành chính (không giảng dạy);
+    // Lãnh đạo Khoa, Bộ môn, Giáo vụ và Giảng viên sẽ vào Sảnh chung để dùng đủ cả Giảng dạy lẫn Cổng KTYH
+    const KTYH_AUTO_OPEN_ROLES = ['ktyh_specialist'];
     const KTYH_ALL_STAFF_ROLES = ['admin', 'all', 'ktyh_dean', 'ktyh_head', 'ktyh_academic', 'ktyh_specialist', 'teacher', 'timekeeper'];
 
     const ensureFloatingLauncher = (show, roleKey) => {
@@ -1799,24 +2806,22 @@ window.render_ktyh_subjects_exams_tab = function(box) {
             if (btn) btn.remove();
             return;
         }
-        if (!btn) {
-            let meta = window.KTYH_ROLE_META[roleKey] || { short: 'Khoa KTYH', color: '#10b981' };
-            document.body.insertAdjacentHTML('beforeend', `
-                <button id="ktyh_floating_launcher_btn" type="button"
-                    onclick="window.open_ktyh_faculty_portal()"
-                    style="position: fixed; right: 14px; bottom: 18px; z-index: 99990; background: linear-gradient(135deg, #065f46, #10b981); color: #fff; border: 1px solid #6ee7b7; border-radius: 999px; padding: 8px 14px; font-size: 0.8rem; font-weight: 700; box-shadow: 0 6px 20px rgba(0,0,0,0.45); display: flex; align-items: center; gap: 6px;">
-                    <i class="bi bi-hospital-fill"></i>
-                    <span>Cổng Khoa KTYH (${meta.short})</span>
-                </button>
-            `);
-        }
+        if (btn) btn.remove();
+        let meta = (window.KTYH_ROLE_META && window.KTYH_ROLE_META[roleKey]) || { short: 'Khoa KTYH', color: '#10b981' };
+        document.body.insertAdjacentHTML('beforeend', `
+            <button id="ktyh_floating_launcher_btn" type="button"
+                onclick="window.open_ktyh_faculty_portal()"
+                style="position: fixed; right: 14px; bottom: 18px; z-index: 99990; background: linear-gradient(135deg, #065f46, #10b981); color: #fff; border: 1px solid #6ee7b7; border-radius: 999px; padding: 8px 14px; font-size: 0.8rem; font-weight: 700; box-shadow: 0 6px 20px rgba(0,0,0,0.45); display: flex; align-items: center; gap: 6px;">
+                <i class="bi bi-hospital-fill"></i>
+                <span>Cổng Khoa KTYH (${meta.short})</span>
+            </button>
+        `);
     };
 
-    setInterval(() => {
+    window.sync_ktyh_login_ui = function() {
         let uid = String(window.current_student_id || '').trim();
         let role = String(window.current_user_role || '').trim().toLowerCase();
 
-        // Chưa đăng nhập hoặc đã đăng xuất
         if (!uid || !role) {
             lastRoutedSignature = '';
             ensureFloatingLauncher(false);
@@ -1829,10 +2834,9 @@ window.render_ktyh_subjects_exams_tab = function(box) {
             return;
         }
 
-        // Luôn hiện nút mở nhanh Cổng Khoa KTYH cho toàn bộ cán bộ/giảng viên (trừ Admin đã có thẻ trên Hub)
-        ensureFloatingLauncher(role !== 'admin' && role !== 'all', role);
+        // Đã có thẻ KHOA KỸ THUẬT Y HỌC trực tiếp trên Sảnh chung nên tắt nút nổi tránh trùng lặp
+        ensureFloatingLauncher(false, role);
 
-        // Nếu là Lãnh đạo Khoa / Bộ môn / Giáo vụ / Chuyên viên vừa đăng nhập -> Tự mở thẳng Cổng Khoa KTYH
         let sig = `${uid}__${role}`;
         if (KTYH_AUTO_OPEN_ROLES.includes(role) && lastRoutedSignature !== sig) {
             lastRoutedSignature = sig;
@@ -1840,7 +2844,23 @@ window.render_ktyh_subjects_exams_tab = function(box) {
                 if (!document.getElementById('ktyh_faculty_portal_modal') && typeof window.open_ktyh_faculty_portal === 'function') {
                     window.open_ktyh_faculty_portal();
                 }
-            }, 350);
+            }, 300);
         }
-    }, 500);
+    };
+
+    // Tự động dọn nút nổi khi người dùng bấm Đăng xuất
+    if (typeof window.logout_user === 'function' && !window.logout_user._ktyhWrapped) {
+        const origLogout = window.logout_user;
+        window.logout_user = function(...args) {
+            lastRoutedSignature = '';
+            ensureFloatingLauncher(false);
+            return origLogout.apply(this, args);
+        };
+        window.logout_user._ktyhWrapped = true;
+    }
+
+    // Chạy 1 lần duy nhất nếu phiên đăng nhập đã sẵn có trước khi file này nạp
+    if (window.current_student_id && window.current_user_role) {
+        window.sync_ktyh_login_ui();
+    }
 })();
