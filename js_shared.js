@@ -369,6 +369,7 @@ window.client_ip_info = "[Đang lấy IP...] ";
 // điều kiện `typeof timer_interval !== 'undefined'` phía dưới luôn sai — đã dọn sạch.
 // Thay vì dùng 'let', hãy gắn trực tiếp vào window để các hàm giám sát truy cập đúng biến
 window.offense_count = 0;
+window.screenshot_count = 0;
 window.away_time_total = 0;
 window.last_away_time = null;
 window.disable_admin_cheat_warning = false;
@@ -770,12 +771,76 @@ window.show_cheat_warning_ui = function(lastDuration, isExempt) {
         toast.innerHTML = `<span><i class="bi bi-shield-check me-1"></i> Edit Mode - Vừa rời: <b>${lastDuration}s</b> | Vi phạm: <b>${window.offense_count}</b> lần</span><button class="btn btn-sm btn-light py-0 px-2 fw-bold" style="font-size: 0.75rem; border-radius: 12px; color: #0ea5e9; transition: 0.2s;" onclick="window.disable_admin_cheat_warning = true; this.parentElement.remove()">Tắt vĩnh viễn</button>`;
         document.body.appendChild(toast);
     } else {
-        toast.style.background = "rgba(220, 38, 38, 0.95)"; toast.style.color = "white"; toast.style.border = "1px solid rgba(255,255,255,0.3)";
+        toast.style.background = "rgba(148, 14, 14, 0.95)"; toast.style.color = "white"; toast.style.border = "1px solid rgba(255,255,255,0.3)";
         toast.innerHTML = `<span><i class="bi bi-exclamation-triangle-fill text-warning me-1"></i> <b>Cảnh báo!</b> Bạn vừa rời tab. Vi phạm: <b>${window.offense_count}</b> lần (Tổng: <b>${window.away_time_total}s</b>)</span>`;
         document.body.appendChild(toast);
         setTimeout(() => { toast.style.opacity = "0"; toast.style.transition = "opacity 0.4s ease"; setTimeout(() => toast.remove(), 400); }, 3000);
     }
 }
+
+// 📸 CẢNH BÁO CHỤP MÀN HÌNH (ĐỒNG BỘ GIAO DIỆN VỚI CẢNH BÁO RỜI TAB)
+window._lastScreenshotWarnTs = 0;
+window.trigger_screenshot_warning = function() {
+    let quizArea = document.getElementById('quiz_area');
+    let isAtMenu = (!quizArea || quizArea.innerHTML.trim() === '' || quizArea.style.display === 'none');
+    let isFinished = window.quiz_end_time != null;
+    if (isAtMenu || isFinished) return;
+
+    let now = Date.now();
+    if (now - window._lastScreenshotWarnTs < 1500) return; // Chống đếm trùng 1 lần bấm
+    window._lastScreenshotWarnTs = now;
+
+    let role = String(window.current_user_role || "").toLowerCase();
+    let perms = String(window.current_user_permissions || window.current_permissions || "").toLowerCase();
+    let isExempt = (role === "admin" || role === "all" || role === "teacher" || perms.includes("edit") || perms === "all");
+    if (isExempt && window.disable_admin_cheat_warning) return;
+
+    window.screenshot_count = (window.screenshot_count || 0) + 1;
+    window.offense_count = (window.offense_count || 0) + 1;
+    if (typeof window.play_sound === 'function') window.play_sound('error');
+
+    // Ghi nhận trạng thái lên phòng thi thật nếu đang thi
+    if (!isExempt && window.is_study_mode === false && !window._is_exam_submitting_or_done && window.proctoring_state?.exam_code && window.current_student_id) {
+        try {
+            const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+            if (clientDb) {
+                clientDb.from('exam_results')
+                    .update({ client_status: `CHỤP MÀN HÌNH x${window.screenshot_count} (VP:${window.offense_count})` })
+                    .eq('exam_code', window.proctoring_state.exam_code)
+                    .ilike('student_id', String(window.current_student_id).trim())
+                    .eq('is_submitted', false)
+                    .then(() => {});
+            }
+        } catch (e) {}
+    }
+
+    let overlayId = 'anti_cheat_toast';
+    let existing = document.getElementById(overlayId);
+    if (existing) existing.remove();
+
+    let toast = document.createElement('div');
+    toast.id = overlayId;
+    toast.style.cssText = "position: fixed; top: 15px; left: 50%; transform: translateX(-50%); z-index: 9999999; font-size: 0.85rem; padding: 6px 16px; border-radius: 50px; display: flex; align-items: center; gap: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.3); max-width: 94vw; animation: animate__fadeInDown 0.3s ease;";
+
+    if (isExempt) {
+        toast.style.background = "rgba(14, 165, 233, 0.95)";
+        toast.style.color = "white";
+        toast.style.border = "1px solid rgba(255,255,255,0.3)";
+        toast.innerHTML = `<span><i class="bi bi-camera-fill me-1"></i> Edit Mode - Chụp màn hình: <b>${window.screenshot_count}</b> lần | Vi phạm: <b>${window.offense_count}</b></span><button class="btn btn-sm btn-light py-0 px-2 fw-bold" style="font-size: 0.75rem; border-radius: 12px; color: #0ea5e9;" onclick="window.disable_admin_cheat_warning = true; this.parentElement.remove()">Tắt vĩnh viễn</button>`;
+        document.body.appendChild(toast);
+    } else {
+        toast.style.background = "rgba(220, 38, 38, 0.95)";
+        toast.style.color = "white";
+        toast.style.border = "1px solid rgba(255,255,255,0.3)";
+        toast.innerHTML = `<span><i class="bi bi-camera-fill text-warning me-1"></i> <b>Cảnh báo!</b> Phát hiện chụp màn hình: <b>${window.screenshot_count}</b> lần (Tổng vi phạm: <b>${window.offense_count}</b>)</span>`;
+        document.body.appendChild(toast);
+        setTimeout(() => {
+            toast.style.opacity = "0";
+            toast.style.transition = "opacity 0.4s ease";
+            setTimeout(() => toast.remove(), 400);
+        }, 3500);
+    }
+};
 
 // =========================================================================
 // 🧭 PHẦN 4: ĐIỀU HƯỚNG MÀN HÌNH CHÍNH & TẢI NGẦM (NAVIGATION)
@@ -2547,6 +2612,9 @@ window.fetch_admin_history = async function() {
             if (isAbsent) alertMessages.push('Đình chỉ / Vắng');
             if (isLocked) alertMessages.push('Đang khóa máy');
             if (isForced) alertMessages.push('Cưỡng chế thu bài');
+            if (stRaw.includes('CHỤP MÀN HÌNH')) {
+                alertMessages.push(stRaw);
+            }
             if (!isSub && !isLiveDoingNow) {
                 alertMessages.push(`Chưa nộp bài (${prog}%)`);
             } else if (isLiveDoingNow) {
@@ -5694,10 +5762,15 @@ document.addEventListener("DOMContentLoaded", function() {
 
     document.addEventListener('keydown', function(e) {
         if (is_exempt_from_anti_cheat()) return;
+        let k = (e.key || '').toUpperCase();
         if (e.key === 'F12' || e.keyCode === 123) e.preventDefault();
-        if (e.ctrlKey && ['U', 'P', 'S'].includes(e.key.toUpperCase())) e.preventDefault();
-        if (e.ctrlKey && e.shiftKey && ['I', 'J', 'C'].includes(e.key.toUpperCase())) e.preventDefault();
-        if (e.metaKey && e.shiftKey && e.key.toUpperCase() === 'S') document.body.classList.add('anti-ai-blur');
+        if (e.ctrlKey && ['U', 'P', 'S'].includes(k)) e.preventDefault();
+        if (e.ctrlKey && e.shiftKey && ['I', 'J', 'C'].includes(k)) e.preventDefault();
+        if (e.key === 'PrintScreen' || e.keyCode === 44 || (e.metaKey && e.shiftKey && ['S', '3', '4', '5'].includes(k))) {
+            document.body.classList.add('anti-ai-blur');
+            if (typeof window.trigger_screenshot_warning === 'function') window.trigger_screenshot_warning();
+            setTimeout(() => { if (document.hasFocus()) document.body.classList.remove('anti-ai-blur'); }, 2000);
+        }
     });
 
     document.addEventListener('keyup', function(e) {
@@ -5705,22 +5778,32 @@ document.addEventListener("DOMContentLoaded", function() {
         if (e.key === 'PrintScreen' || e.keyCode === 44) {
             document.body.classList.add('anti-ai-blur');
             if (navigator.clipboard) navigator.clipboard.writeText('Hành vi chụp ảnh đề thi đã bị chặn!');
-            setTimeout(() => document.body.classList.remove('anti-ai-blur'), 2000);
+            if (typeof window.trigger_screenshot_warning === 'function') window.trigger_screenshot_warning();
+            setTimeout(() => { if (document.hasFocus()) document.body.classList.remove('anti-ai-blur'); }, 2000);
         }
     });
 
     let quizContainer = document.getElementById('quiz_area');
-    function applyBlurDefense() {
+    function applyBlurDefense(fromWindowBlur = false) {
         let isAtMenu = (!quizContainer || quizContainer.innerHTML.trim() === '' || quizContainer.style.display === 'none');
         let isFinished = window.quiz_end_time != null; 
         if (!is_exempt_from_anti_cheat() && !isAtMenu && !isFinished) {
             document.body.classList.add('anti-ai-blur');
             document.body.offsetHeight;
+
+            // Đợi 150ms: Nếu tab vẫn hiển thị (!document.hidden) nghĩa là lớp phủ chụp ảnh / AssistiveTouch đang đè lên màn hình
+            if (fromWindowBlur) {
+                setTimeout(() => {
+                    if (!document.hidden && typeof window.trigger_screenshot_warning === 'function') {
+                        window.trigger_screenshot_warning();
+                    }
+                }, 150);
+            }
         }
     }
     function removeBlurDefense() { if (document.hasFocus()) document.body.classList.remove('anti-ai-blur'); }
 
-    window.addEventListener('blur', applyBlurDefense);
+    window.addEventListener('blur', function() { applyBlurDefense(true); });
     document.addEventListener('mouseleave', function(e) { if(e.clientY <= 0 || e.clientX <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) applyBlurDefense(); });
     window.addEventListener('focus', removeBlurDefense);
     document.addEventListener('mouseenter', removeBlurDefense);
@@ -7751,42 +7834,53 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
 };
 
 // =========================================================================
-// 🎨 ADMIN: VẼ GIAO DIỆN DANH SÁCH (TÍCH HỢP QUY TRÌNH ĐIỂM DANH TRƯỚC THI)
+// 🎨 ADMIN: VẼ GIAO DIỆN DANH SÁCH (TÍCH HỢP ĐIỂM DANH & CẢNH BÁO CHỤP MÀN HÌNH)
 // =========================================================================
 window.render_troubleshoot_list = function(searchQuery) {
     let listContainer = document.getElementById('troubleshoot_student_list');
     if(!listContainer || !window.current_troubleshoot_users) return;
 
+    window._ts_screenshot_map = window._ts_screenshot_map || {};
+
     let q = searchQuery.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     let filterType = window.current_troubleshoot_filter || 'all';
 
-    // 🌟 1. MỞ RỘNG BỘ ĐẾM (Tách rõ "not_started" và "absent")
+    // 🌟 1. BỘ ĐẾM TRẠNG THÁI (Nhận diện cả trạng thái CHỤP MÀN HÌNH thuộc nhóm Đang thi)
     let counts = { all: window.current_troubleshoot_users.length, not_started: 0, online: 0, away: 0, offline: 0, absent: 0, submitted: 0, punished: 0 };
 
     window.current_troubleshoot_users.forEach(u => {
         let isPunished = window.current_troubleshoot_punished.find(p => p.id === u.id);
-        
         let score = window.current_troubleshoot_submitted[u.id];
         let isSub = score !== undefined;
-        let isMarkedAbsent = isSub && Number(score) === -1; // -1 là cờ đánh vắng (Ghost Submit)
-        let isActuallySub = isSub && Number(score) !== -1;  // Nộp bài thật sự
-        
+        let isMarkedAbsent = isSub && Number(score) === -1;
+        let isActuallySub = isSub && Number(score) !== -1;
         let isStarted = window.current_troubleshoot_started.includes(u.id);
         let sync = window.current_troubleshoot_sync[u.id] || { client_status: 'OFFLINE' };
 
+        let rawSt = String(sync.client_status || '');
+        let isSsStatus = rawSt.includes('CHỤP MÀN HÌNH');
+        let ssMatch = rawSt.match(/CHỤP MÀN HÌNH\s*x(\d+)/i);
+        if (ssMatch) {
+            window._ts_screenshot_map[u.id] = Math.max(window._ts_screenshot_map[u.id] || 0, parseInt(ssMatch[1], 10) || 1);
+        } else if (isSsStatus && !window._ts_screenshot_map[u.id]) {
+            window._ts_screenshot_map[u.id] = 1;
+        } else if (!isStarted && !isSub && !isPunished) {
+            delete window._ts_screenshot_map[u.id]; // Tự xóa vết nếu Admin đã Reset bài
+        }
+
         if (isPunished) counts.punished++;
-        else if (isMarkedAbsent) counts.absent++; // Bị thầy đánh vắng
+        else if (isMarkedAbsent) counts.absent++;
         else if (isActuallySub) counts.submitted++;
         else if (isStarted) {
-            if (sync.client_status === 'ONLINE') counts.online++;
+            if (sync.client_status === 'ONLINE' || isSsStatus) counts.online++;
             else if (sync.client_status === 'AWAY') counts.away++;
             else counts.offline++;
         } else {
-            counts.not_started++; // Chưa kết nối, ngồi chờ điểm danh
+            counts.not_started++;
         }
     });
 
-    // 🌟 2. CẬP NHẬT TÊN VÀ SỐ LƯỢNG TRÊN CÁC NÚT TAB (Cập nhật mảng tab mới)
+    // 🌟 2. CẬP NHẬT SỐ LƯỢNG TRÊN CÁC NÚT TAB
     ['all', 'not_started', 'online', 'away', 'offline', 'absent', 'submitted', 'punished'].forEach(f => {
         let btn = document.getElementById('ts_filter_' + f);
         if (btn) {
@@ -7800,27 +7894,26 @@ window.render_troubleshoot_list = function(searchQuery) {
     window.current_troubleshoot_users.forEach(u => {
         let matchStr = (u.rawId + " " + u.name + " " + u.cls).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
         let isPunished = window.current_troubleshoot_punished.find(p => p.id === u.id);
-        
         let score = window.current_troubleshoot_submitted[u.id];
         let isSub = score !== undefined;
         let isMarkedAbsent = isSub && Number(score) === -1;
         let isActuallySub = isSub && Number(score) !== -1;
-
         let isStarted = window.current_troubleshoot_started.includes(u.id);
         let sync = window.current_troubleshoot_sync[u.id] || { client_status: 'OFFLINE', offenses: 0, away: 0, progress: 0 };
+        let isSsStatus = String(sync.client_status || '').includes('CHỤP MÀN HÌNH');
 
         let passFilter = true;
         if (filterType === 'punished' && !isPunished) passFilter = false;
         if (filterType === 'submitted' && !isActuallySub) passFilter = false;
-        if (filterType === 'absent' && !isMarkedAbsent) passFilter = false; // Chỉ lấy những em bị đánh vắng
-        if (filterType === 'not_started' && (isPunished || isSub || isStarted)) passFilter = false; // Thuần túy Chưa thi
+        if (filterType === 'absent' && !isMarkedAbsent) passFilter = false;
+        if (filterType === 'not_started' && (isPunished || isSub || isStarted)) passFilter = false;
         
-        if (filterType === 'online' && (isPunished || isSub || !isStarted || sync.client_status !== 'ONLINE')) passFilter = false;
+        if (filterType === 'online' && (isPunished || isSub || !isStarted || (sync.client_status !== 'ONLINE' && !isSsStatus))) passFilter = false;
         if (filterType === 'away' && (isPunished || isSub || !isStarted || sync.client_status !== 'AWAY')) passFilter = false;
         if (filterType === 'offline' && (isPunished || isSub || !isStarted || sync.client_status !== 'OFFLINE')) passFilter = false;
 
         if (passFilter && (q === "" || matchStr.includes(q))) {
-            filteredUsers.push({ ...u, isPunished, isSub, score, isStarted, sync, isMarkedAbsent, isActuallySub });
+            filteredUsers.push({ ...u, isPunished, isSub, score, isStarted, sync, isMarkedAbsent, isActuallySub, isSsStatus });
         }
     });
 
@@ -7828,7 +7921,7 @@ window.render_troubleshoot_list = function(searchQuery) {
     let html = '';
     let displayIndex = 1;
 
-    // 🌟 4. VẼ GIAO DIỆN (Thêm nút Đánh Vắng và Hủy Vắng)
+    // 🌟 4. VẼ GIAO DIỆN TỪNG THÍ SINH
     filteredUsers.forEach(u => {
         let statusBadge = '';
         let warningBadge = '';
@@ -7837,13 +7930,22 @@ window.render_troubleshoot_list = function(searchQuery) {
         
         let safeName = u.name.replace(/'/g, "\\'");
         let safeExamCode = window.current_troubleshoot_exam || '';
+        let ssCount = (window._ts_screenshot_map && window._ts_screenshot_map[u.id]) || 0;
 
-        let hasStrangeBehavior = (u.sync.offenses > 0 || u.sync.client_status === 'AWAY') && !u.isActuallySub && !u.isPunished && !u.isMarkedAbsent;
+        let hasStrangeBehavior = (u.sync.offenses > 0 || u.sync.client_status === 'AWAY' || ssCount > 0) && !u.isActuallySub && !u.isPunished && !u.isMarkedAbsent;
 
         if (hasStrangeBehavior) {
-            warningBadge = `<span class="text-danger ms-2 animate__animated animate__flash animate__infinite animate__slower" style="font-size: 0.7rem; font-weight: bold;"><i class="bi bi-exclamation-triangle-fill"></i> Rời tab x${u.sync.offenses} (${u.sync.away}s)</span>`;
+            let tabWarn = (u.sync.offenses > 0 || u.sync.client_status === 'AWAY')
+                ? `<span class="badge ms-2 px-2 py-1" style="background: #facc15; color: #090d16; border: 1px solid #fef08a; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.2px; box-shadow: 0 2px 6px rgba(0,0,0,0.45);"><i class="bi bi-exclamation-triangle-fill me-1"></i>Rời tab x${u.sync.offenses} (${u.sync.away}s)</span>`
+                : '';
+            let ssWarn = ssCount > 0
+                ? `<span class="badge ms-2 px-2 py-1" style="background: #dc2626; color: #ffffff; border: 1px solid #fca5a5; font-size: 0.72rem; font-weight: 800; box-shadow: 0 2px 6px rgba(0,0,0,0.45);"><i class="bi bi-camera-fill me-1"></i>Chụp MH x${ssCount}</span>`
+                : '';
+            warningBadge = tabWarn + ssWarn;
             borderClass = 'border-danger shadow';
-            customStyle = `background: rgba(239, 68, 68, 0.08) !important; box-shadow: 0 0 12px rgba(239, 68, 68, 0.25); border: 1px solid #ef4444 !important; transition: 0.2s;`;
+            customStyle = `background: linear-gradient(90deg, rgba(153, 27, 27, 0.36) 0%, rgba(24, 27, 32, 0.96) 100%) !important; box-shadow: 0 0 14px rgba(239, 68, 68, 0.3); border: 1.5px solid #f87171 !important; transition: 0.2s;`;
+        } else if (ssCount > 0 && u.isActuallySub) {
+            warningBadge = `<span class="badge ms-2 px-2 py-1" style="background: #dc2626; color: #ffffff; border: 1px solid #fca5a5; font-size: 0.72rem; font-weight: 800;"><i class="bi bi-camera-fill me-1"></i>Chụp MH x${ssCount}</span>`;
         }
 
         let progressPct = u.isActuallySub ? 100 : (u.sync.progress || 0);
@@ -7862,16 +7964,15 @@ window.render_troubleshoot_list = function(searchQuery) {
 
         let actionHtml = '';
 
-        // 🌟 LÔ-GIC GIAO DIỆN CHÍNH
         if (u.isPunished) {
             let label = u.isPunished.type === 'ban' ? 'Đình chỉ' : 'Khóa máy';
             statusBadge = `<span class="badge bg-danger ms-1" style="font-size: 0.65rem;">${label}</span>`;
             borderClass = 'border-danger';
-        } else if (u.isMarkedAbsent) { // <--- THÊM MỚI: UI KHI BỊ ĐÁNH VẮNG
+        } else if (u.isMarkedAbsent) {
             statusBadge = `<span class="badge bg-danger text-white ms-1 shadow-sm px-2" style="font-size: 0.75rem; border: 1px solid #b91c1c;">🚫 Bị Đánh Vắng</span>`;
             borderClass = 'border-danger';
             actionHtml = `<button class="btn btn-sm btn-outline-warning py-0 px-2 fw-bold border-warning" style="font-size: 0.7rem; height: 22px;" onclick="event.preventDefault(); window.delete_student_score('${safeExamCode}', '${u.id}', '${safeName}')" title="Hủy vắng (Cho phép vào thi)"><i class="bi bi-unlock-fill"></i> Hủy Vắng</button>`;
-        } else if (u.isActuallySub) { // <--- CẬP NHẬT: Phân biệt Tự nộp và Bị hệ thống thu bài
+        } else if (u.isActuallySub) {
             let rawStatus = String((u.sync && u.sync.client_status) || u.client_status || '');
             let isForcedSub = rawStatus.includes('Đã thu bài') || rawStatus.includes('THU BÀI');
 
@@ -7891,11 +7992,11 @@ window.render_troubleshoot_list = function(searchQuery) {
             let isBypassed = Boolean((u.sync && u.sync.bypass_sensor) || (window.sensor_bypass_map && window.sensor_bypass_map[u.id]));
             let bypassBadge = isBypassed ? `<span class="badge bg-info text-dark ms-1" style="font-size: 0.62rem;">🔓 Đã miễn cảm biến</span>` : '';
 
-            if (u.sync.client_status === 'ONLINE') {
+            if (u.sync.client_status === 'ONLINE' || u.isSsStatus) {
                 statusBadge = `<span class="badge bg-success ms-1" style="font-size: 0.65rem;">Đang thi</span>${bypassBadge}`;
                 if (!hasStrangeBehavior) borderClass = 'border-success';
             } else if (u.sync.client_status === 'AWAY') {
-                statusBadge = `<span class="badge bg-warning text-dark ms-1" style="font-size: 0.65rem;">Rời Tab</span>${bypassBadge}`;
+                statusBadge = `<span class="badge ms-1 px-2" style="background: #f97316; color: #ffffff; border: 1px solid #fdba74; font-size: 0.68rem; font-weight: 800;">⚠️ Đang Rời Tab</span>${bypassBadge}`;
             } else {
                 statusBadge = `<span class="badge bg-secondary ms-1 border border-secondary" style="font-size: 0.65rem; opacity: 0.8;">Đứt mạng/Thoát</span>${bypassBadge}`;
             }
@@ -7905,7 +8006,7 @@ window.render_troubleshoot_list = function(searchQuery) {
                     <button class="btn btn-sm ${bypassBtnClass} py-0 px-2" style="font-size: 0.68rem; height: 22px;" onclick="event.preventDefault(); window.admin_toggle_sensor_bypass('${safeExamCode}', '${u.id}', '${safeName}')" title="Cho phép thi không cần cảm biến góc nghiêng"><i class="bi bi-phone-flip"></i> ${isBypassed ? 'Đã miễn CB' : 'Miễn CB'}</button>
                     <button class="btn btn-sm btn-outline-secondary py-0 px-2 text-white-50 border-secondary" style="font-size: 0.7rem; height: 22px;" onclick="event.preventDefault(); window.delete_student_score('${safeExamCode}', '${u.id}', '${safeName}')" title="Reset Trạng thái">Reset</button>
                 </div>`;
-        } else { // <--- UI KHI CHƯA VÀO THI (Kèm nút Miễn CB nếu máy bị chặn ngoài cửa)
+        } else {
             let isBypassed = Boolean((u.sync && u.sync.bypass_sensor) || (window.sensor_bypass_map && window.sensor_bypass_map[u.id]));
             let bypassBadge = isBypassed ? `<span class="badge bg-info text-dark ms-1" style="font-size: 0.62rem;">🔓 Đã miễn cảm biến</span>` : '';
             statusBadge = `<span class="badge bg-dark border border-secondary text-white-50 ms-1" style="font-size: 0.65rem;">Chưa vào thi</span>${bypassBadge}`;
@@ -7919,7 +8020,6 @@ window.render_troubleshoot_list = function(searchQuery) {
         }
 
         let displayStt = (filterType === 'all') ? u.stt : displayIndex++;
-
         let isCheckedAttr = (typeof savedCheckedIds !== 'undefined' && savedCheckedIds.includes(String(u.rawId || '').toLowerCase())) ? 'checked' : '';
         
         html += `
@@ -7947,8 +8047,8 @@ window.render_troubleshoot_list = function(searchQuery) {
 
     if (html === '') html = `<div class="text-center p-4"><i class="bi bi-inbox fs-3 text-white-50"></i><div class="text-white-50 small mt-1">Không có sinh viên nào khớp.</div></div>`;
     let prevScroll = listContainer.scrollTop;
-listContainer.innerHTML = html;
-listContainer.scrollTop = prevScroll;
+    listContainer.innerHTML = html;
+    listContainer.scrollTop = prevScroll;
 };
 
 // 🌟 ĂNG-TEN LẮNG NGHE SỰ KIỆN: Khi sinh viên đổi trạng thái, Admin tự cập nhật
