@@ -1395,7 +1395,7 @@ window.render_admin_hub = function() {
     let subjectCount = Object.keys(subjectConfig).length;
 
     if (canManageBanks) html += renderAdminCard(
-        'Q.LÝ TRẮC NGHIỆM', 
+        'QUẢN LÝ TRẮC NGHIỆM', 
         'Truy cập kho ngân hàng câu hỏi, soạn thảo đề thi và cài đặt ma trận Bloom.', 
         `<i class="bi bi-database"></i> Quản lý ${subjectCount} môn học`, 
         'bi-journal-check', '#38bdf8', 'window.render_student_subject_list("all")'
@@ -1423,7 +1423,7 @@ window.render_admin_hub = function() {
     );
     
     if (canManageUsers) html += renderAdminCard(
-        'Q.LÝ NGƯỜI DÙNG', 
+        'QUẢN LÝ LỚP, NGƯỜI DÙNG', 
         'Thêm sinh viên từ Excel, gán lớp học, cấp quyền Admin/User chi tiết.', 
         `<i class="bi bi-person-lines-fill"></i> Quản lý danh bạ & Lớp`, 
         'bi-people-fill', '#10b981', 'window.render_user_management()'
@@ -1438,7 +1438,7 @@ window.render_admin_hub = function() {
     );
     
     if (canManageAdmissions) html += renderAdminCard(
-        'QL TUYỂN SINH', 
+        'QUẢN LÝ TUYỂN SINH', 
         'Phân tích hồ sơ tuyển sinh, theo dõi nguồn thí sinh và tiến độ nộp hồ sơ.', 
         `<i class="bi bi-pie-chart"></i> Báo cáo tăng trưởng`, 
         'bi-person-plus-fill', '#f472b6', 'window.render_admission_analytics()'
@@ -4004,7 +4004,7 @@ window.render_user_management = async function() {
                         <i class="bi bi-chevron-left fs-4"></i><span class="d-none d-md-inline ms-1">Thoát</span>
                     </button>
                     <h6 class="text-white fw-bold mb-0 text-center flex-grow-1 text-truncate px-2 text-uppercase" style="font-size: 1.1rem; letter-spacing: 0.5px;">
-                        Q.LÝ NGƯỜI DÙNG
+                        QUẢN LÝ LỚP, NGƯỜI DÙNG
                     </h6>
                     <div class="d-flex align-items-center gap-2 flex-shrink-0">
                         <span class="text-white-50 d-none d-sm-block fw-bold ms-2" style="font-size: 0.75rem;">${studentNameDisplay}</span>
@@ -4096,6 +4096,9 @@ window.render_user_management = async function() {
                     <div class="d-flex align-items-center gap-1 gap-md-2 flex-wrap">
                         <button class="btn btn-sm border-0 text-warning fw-bold rounded-pill px-2 px-md-3" style="background: rgba(245, 158, 11, 0.15);" onclick="event.stopPropagation(); window.open_edit_class_modal('${classCode}', '${currentName.replace(/'/g, "\\'")}')" title="Sửa tên lớp">
                             <i class="bi bi-pencil-square"></i> <span class="d-none d-md-inline ms-1">ĐỔI TÊN</span>
+                        </button>
+                        <button class="btn btn-sm border-0 text-info fw-bold rounded-pill px-2 px-md-3" style="background: rgba(14, 165, 233, 0.15);" onclick="event.stopPropagation(); window.open_import_class_scores_modal('${classCode}')" title="Nhập điểm từ file Excel cũ">
+                            <i class="bi bi-upload"></i> <span class="d-none d-md-inline ms-1">NHẬP ĐIỂM</span>
                         </button>
                         <button class="btn btn-sm border-0 text-success fw-bold rounded-pill px-2 px-md-3" style="background: rgba(16, 185, 129, 0.15);" onclick="event.stopPropagation(); window.export_class_scores_excel('${classCode}')" title="Xuất bảng điểm Excel">
                             <i class="bi bi-file-earmark-excel-fill"></i> <span class="d-none d-md-inline ms-1">XUẤT ĐIỂM</span>
@@ -4565,20 +4568,231 @@ window.remove_class = function(classCode) {
 };
 
 // =========================================================================
-// 🚀 XUẤT BẢNG ĐIỂM ĐÀO TẠO: TỰ ĐỘNG XẾP KT1 -> KT5 THEO THỨ TỰ THỜI GIAN
-// Cũ nhất = KT1, tiếp theo = KT2... & Ghi chú chi tiết (Ngày giờ thi, Số phút)
+// 🎨 NẠP THƯ VIỆN HỖ TRỢ BÔI MÀU EXCEL (xlsx-js-style) TỰ ĐỘNG
 // =========================================================================
-window.export_class_scores_excel = async function(classCode) {
-    window.show_toast("<span class='spinner-border spinner-border-sm me-2'></span> Đang tổng hợp điểm theo thứ tự thời gian thi...", false);
-    
-    const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-    const isInAppBrowser = /FBAN|FBAV|Zalo|Messenger|Instagram/i.test(navigator.userAgent);
+window.ensure_styled_xlsx = function() {
+    return new Promise((resolve) => {
+        if (window._styledXlsxReady && window.XLSX) {
+            return resolve(window.XLSX);
+        }
+        const script = document.createElement('script');
+        script.src = 'https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js';
+        script.onload = () => {
+            window._styledXlsxReady = true;
+            resolve(window.XLSX);
+        };
+        script.onerror = () => {
+            // Dự phòng nếu mất mạng CDN: dùng lại XLSX mặc định
+            resolve(window.XLSX);
+        };
+        document.head.appendChild(script);
+    });
+};
 
+// =========================================================================
+// 🚀 XUẤT BẢNG ĐIỂM ĐÀO TẠO: NHẬP FILE MẪU MỚI -> BÔI MÀU -> XẾP ĐIỂM TĂNG DẦN
+// =========================================================================
+window.export_class_scores_excel = function(classCode) {
+    let modalId = 'export_scores_excel_modal';
+    let oldModal = document.getElementById(modalId);
+    if (oldModal) oldModal.remove();
+
+    window._pending_export_students = null;
+
+    let modalHtml = `
+    <div id="${modalId}" class="position-fixed top-0 start-0 w-100 h-100 d-flex flex-column animate__animated animate__fadeIn" style="background: #212529; z-index: 99999; overflow: hidden;">
+        
+        <!-- HEADER -->
+        <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark flex-shrink-0">
+            <button type="button" class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 shadow-none bg-transparent border-0" onclick="document.getElementById('${modalId}').remove()">
+                <i class="bi bi-chevron-left fs-4"></i><span class="ms-1">Thoát</span>
+            </button>
+            <h6 class="text-white fw-bold mb-0 text-center flex-grow-1 text-truncate px-2 text-uppercase" style="font-size: 1.05rem; letter-spacing: 0.5px;">
+                XUẤT BẢNG ĐIỂM LỚP ${classCode}
+            </h6>
+            <div style="width: 60px;"></div>
+        </div>
+
+        <!-- BODY -->
+        <div class="flex-grow-1 overflow-auto d-flex flex-column justify-content-center p-3">
+            <div class="mx-auto w-100" style="max-width: 540px;">
+                <div class="text-center mb-3">
+                    <i class="bi bi-file-earmark-spreadsheet-fill text-success mb-2" style="font-size: 3.3rem; filter: drop-shadow(0 0 12px rgba(16,185,129,0.35));"></i>
+                    <h5 class="fw-bold text-white mb-1">NẠP DANH SÁCH LỚP MỚI NHẤT</h5>
+                    <p class="text-white-50 small mb-0">
+                        Tải lên file Excel hiện tại của lớp <b class="text-warning">${classCode}</b>. Hệ thống sẽ tự động <b>bôi màu biến động</b> và xếp các cột điểm <b>tăng dần căn theo cột cao nhất</b>.
+                    </p>
+                </div>
+
+                <!-- CHÚ THÍCH BÔI MÀU -->
+                <div class="d-flex flex-wrap justify-content-center gap-2 mb-3">
+                    <span class="badge rounded-pill px-2 py-1" style="background:#DCFCE7; color:#065F46; border:1px solid #86EFAC;">🟩 SV mới bổ sung</span>
+                    <span class="badge rounded-pill px-2 py-1" style="background:#FEF9C3; color:#854D0E; border:1px solid #FDE047;">🟨 Đổi STT / Sửa thông tin</span>
+                    <span class="badge rounded-pill px-2 py-1" style="background:#FEE2E2; color:#991B1B; border:1px solid #FCA5A5;">🟥 SV rút khỏi danh sách</span>
+                </div>
+
+                <div class="p-3 rounded-4 border border-secondary mb-3" style="background: #1a1d20;">
+                    <label class="form-label text-info small fw-bold mb-2">
+                        <i class="bi bi-upload me-1"></i> Chọn file Excel danh sách sinh viên (.xlsx, .xls)
+                    </label>
+                    <input type="file" id="export_roster_file_input" class="form-control bg-dark text-white border-secondary" style="border-radius: 12px; padding: 10px 14px;" accept=".xlsx, .xls, .csv" onchange="window.preview_export_roster_file(this, '${classCode}')">
+                    
+                    <div id="export_roster_preview_box" class="mt-3 d-none p-2 rounded-3" style="background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35);">
+                        <div class="text-success fw-bold small" id="export_roster_preview_title"></div>
+                        <div class="text-white-50" style="font-size: 0.75rem;" id="export_roster_preview_sub"></div>
+                    </div>
+                </div>
+
+                <div class="form-check mb-3 px-2">
+                    <input class="form-check-input" type="checkbox" id="chk_sync_roster_to_db">
+                    <label class="form-check-label text-white-50 small" for="chk_sync_roster_to_db">
+                        Đồng thời cập nhật danh sách sinh viên mới này vào lớp <b class="text-light">${classCode}</b> trên hệ thống (thêm SV bổ sung nếu chưa có tài khoản)
+                    </label>
+                </div>
+
+                <div class="text-center mt-4 pt-3 border-top border-secondary border-opacity-50">
+                    <button type="button" class="btn btn-sm btn-outline-secondary rounded-pill px-3" onclick="document.getElementById('${modalId}').remove(); window.run_export_class_scores_excel('${classCode}', null, false);">
+                        <i class="bi bi-database me-1"></i> Xuất nhanh theo danh sách cũ trên hệ thống (không dùng file mới)
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- FOOTER -->
+        <div class="border-top border-secondary bg-dark flex-shrink-0 d-flex w-100 mt-auto">
+            <button type="button" class="btn fw-bold py-3 flex-grow-1 text-danger bg-transparent border-0 border-end border-secondary" style="border-radius: 0;" onclick="document.getElementById('${modalId}').remove()">
+                HỦY BỎ
+            </button>
+            <button type="button" id="btn_confirm_export_excel" class="btn fw-bold py-3 flex-grow-1 text-success bg-transparent border-0" style="border-radius: 0;" onclick="window.confirm_export_with_new_roster('${classCode}')">
+                <i class="bi bi-file-earmark-excel-fill me-1"></i> XÁC NHẬN & XUẤT ĐIỂM
+            </button>
+        </div>
+    </div>`;
+
+    document.body.insertAdjacentHTML('beforeend', modalHtml);
+};
+
+// Đọc & phân tích file Excel danh sách lớp mới ngay khi chọn file
+window.preview_export_roster_file = function(input, classCode) {
+    const file = input.files && input.files[0];
+    const previewBox = document.getElementById('export_roster_preview_box');
+    const titleEl = document.getElementById('export_roster_preview_title');
+    const subEl = document.getElementById('export_roster_preview_sub');
+
+    if (!file) {
+        window._pending_export_students = null;
+        if (previewBox) previewBox.classList.add('d-none');
+        return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = function(e) {
+        try {
+            const data = new Uint8Array(e.target.result);
+            const workbook = XLSX.read(data, { type: 'array' });
+            const sheet = workbook.Sheets[workbook.SheetNames[0]];
+
+            // Tự động dò dòng tiêu đề chứa "Mã sinh viên"
+            const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+            let headerRowIndex = 0;
+            for (let i = 0; i < Math.min(rawRows.length, 15); i++) {
+                let rowStr = rawRows[i].map(c => String(c || "").trim().toLowerCase()).join("|");
+                if (rowStr.includes("mã sinh viên") || rowStr.includes("ma sinh vien") || rowStr.includes("mã sv") || rowStr.includes("masv")) {
+                    headerRowIndex = i;
+                    break;
+                }
+            }
+
+            const jsonData = XLSX.utils.sheet_to_json(sheet, { range: headerRowIndex, defval: "" });
+
+            const getColVal = (row, candidates) => {
+                const keys = Object.keys(row);
+                for (let cand of candidates) {
+                    let exact = keys.find(k => k.trim().toLowerCase() === cand.toLowerCase());
+                    if (exact !== undefined && String(row[exact]).trim() !== "") return String(row[exact]).trim();
+                }
+                return "";
+            };
+
+            let parsedList = [];
+            jsonData.forEach((row) => {
+                let maSV = getColVal(row, ['Mã sinh viên', 'Ma sinh vien', 'Mã SV', 'MaSV', 'student_id']);
+                if (!maSV) return;
+
+                let ho = getColVal(row, ['Họ', 'Ho', 'Họ đệm', 'Họ và tên đệm']);
+                let ten = getColVal(row, ['Tên', 'Ten']);
+                let hoTenGop = getColVal(row, ['Họ và tên', 'Họ tên', 'Ho ten', 'full_name']);
+
+                if (!ho && !ten && hoTenGop) {
+                    let parts = hoTenGop.split(/\s+/);
+                    ten = parts.length > 0 ? parts.pop() : "";
+                    ho = parts.join(' ');
+                }
+                let fullName = `${ho} ${ten}`.trim() || hoTenGop;
+
+                let sttRaw = getColVal(row, ['STT', 'Stt']);
+                let sttVal = (sttRaw !== "" && !isNaN(Number(sttRaw))) ? Number(sttRaw) : (parsedList.length + 1);
+
+                parsedList.push({
+                    stt: sttVal,
+                    student_id: maSV,
+                    ho: ho,
+                    ten: ten,
+                    full_name: fullName,
+                    ngay_sinh: getColVal(row, ['Ngày sinh', 'Ngay sinh', 'ngay_sinh']),
+                    khoa_hoc: getColVal(row, ['Khóa học', 'Khoa hoc', 'khoa_hoc']),
+                    nganh_hoc: getColVal(row, ['Ngành học', 'Nganh hoc', 'nganh_hoc']),
+                    thoi_diem_dang_ky: getColVal(row, ['Thời điểm đăng ký', 'Thoi diem dang ky', 'thoi_diem_dang_ky']),
+                    lan_hoc: getColVal(row, ['Lần học', 'Lan hoc']),
+                    existing_cc: getColVal(row, ['Điểm CC', 'Diem CC', 'CC']),
+                    existing_note: getColVal(row, ['Ghi chú', 'Ghi chu'])
+                });
+            });
+
+            if (parsedList.length === 0) {
+                window._pending_export_students = null;
+                if (previewBox) previewBox.classList.add('d-none');
+                window.show_toast("⚠️ Không tìm thấy cột 'Mã sinh viên' hợp lệ trong file Excel!", true);
+                return;
+            }
+
+            window._pending_export_students = parsedList;
+            if (previewBox && titleEl && subEl) {
+                previewBox.classList.remove('d-none');
+                titleEl.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> Đã đọc thành công ${parsedList.length} sinh viên từ file mới`;
+                subEl.innerHTML = `SV đầu: <b>${parsedList[0].student_id} - ${parsedList[0].full_name}</b> • SV cuối: <b>${parsedList[parsedList.length - 1].student_id} - ${parsedList[parsedList.length - 1].full_name}</b>`;
+            }
+        } catch (err) {
+            window._pending_export_students = null;
+            window.show_toast("❌ Lỗi đọc file Excel: " + err.message, true);
+        }
+    };
+    reader.readAsArrayBuffer(file);
+};
+
+// Xác nhận sau khi chọn file Excel mới
+window.confirm_export_with_new_roster = function(classCode) {
+    if (!window._pending_export_students || window._pending_export_students.length === 0) {
+        return window.show_toast("⚠️ Vui lòng chọn file Excel danh sách lớp mới trước khi xuất!", true);
+    }
+    const shouldSyncDb = document.getElementById('chk_sync_roster_to_db')?.checked || false;
+    const rosterCopy = [...window._pending_export_students];
+
+    let modalEl = document.getElementById('export_scores_excel_modal');
+    if (modalEl) modalEl.remove();
+
+    window.run_export_class_scores_excel(classCode, rosterCopy, shouldSyncDb);
+};
+
+// Hàm lõi xử lý tổng hợp điểm, bôi màu biến động, xếp điểm tăng dần căn phải & xuất Excel
+window.run_export_class_scores_excel = async function(classCode, uploadedRoster = null, syncRosterToDb = false) {
+    window.show_toast("<span class='spinner-border spinner-border-sm me-2'></span> Đang đối chiếu danh sách, bôi màu & xếp điểm tăng dần...", false);
+    
+    const isInAppBrowser = /FBAN|FBAV|Zalo|Messenger|Instagram/i.test(navigator.userAgent);
     if (isInAppBrowser) {
         window.show_toast("⚠️ CẢNH BÁO: Zalo/Messenger có thể chặn tải file. Hãy bấm nút (⋮) góc phải và chọn 'Mở bằng Trình duyệt' (Chrome/Safari) để xuất điểm!", true);
     }
 
-    // Hàm phụ định dạng ngày giờ đẹp: DD/MM/YYYY HH:mm
     const formatExamDate = (rawDate) => {
         if (!rawDate) return "Không rõ ngày";
         let d = new Date(rawDate);
@@ -4592,29 +4806,222 @@ window.export_class_scores_excel = async function(classCode) {
     };
 
     try {
+        // Nạp thư viện hỗ trợ tô màu ô Excel
+        const StyledXLSX = await window.ensure_styled_xlsx();
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
 
-        // 1. Lấy danh sách Sinh viên của lớp (chỉ lấy cột hành chính, không kéo password)
-        const { data: students, error: errUsers } = await clientDb
+        // 1. Lấy danh sách sinh viên hiện có trên hệ thống (sắp xếp A-Z để đối chiếu STT cũ)
+        const { data: dbStudentsRaw, error: errUsers } = await clientDb
             .from('users')
             .select('student_id, full_name, class_code, ngay_sinh, khoa_hoc, nganh_hoc, thoi_diem_dang_ky')
             .eq('class_code', classCode);
         if (errUsers) throw errUsers;
-        if (!students || students.length === 0) return window.show_toast("⚠️ Lớp này chưa có sinh viên!", true);
 
-        const studentIdsRaw = students.map(s => String(s.student_id).trim());
+        const dbStudents = [...(dbStudentsRaw || [])].sort((a, b) => {
+            let nameA = (a.full_name || "").trim().split(' ').pop().toLowerCase();
+            let nameB = (b.full_name || "").trim().split(' ').pop().toLowerCase();
+            return nameA.localeCompare(nameB, 'vi');
+        });
+
+        let dbStudentMap = {};
+        dbStudents.forEach((s, idx) => {
+            if (s.student_id) {
+                dbStudentMap[String(s.student_id).trim().toLowerCase()] = {
+                    ...s,
+                    old_stt: idx + 1
+                };
+            }
+        });
+
+        let finalStudents = [];
+        let removedStudents = [];
+        let changeSummaryRows = [];
+
+        if (uploadedRoster && uploadedRoster.length > 0) {
+            let seenKeys = new Set();
+
+            // 🌟 ĐỐI CHIẾU TỪNG SINH VIÊN TRONG FILE MỚI VỚI HỆ THỐNG CŨ
+            finalStudents = uploadedRoster.map((item, idx) => {
+                let key = String(item.student_id).trim().toLowerCase();
+                seenKeys.add(key);
+                let dbMatch = dbStudentMap[key];
+
+                let ho = item.ho;
+                let ten = item.ten;
+                if (!ho && !ten && dbMatch?.full_name) {
+                    let parts = String(dbMatch.full_name).trim().split(/\s+/);
+                    ten = parts.length > 0 ? parts.pop() : "";
+                    ho = parts.join(' ');
+                }
+                let cleanFullName = item.full_name || dbMatch?.full_name || "";
+                let newStt = item.stt || (idx + 1);
+
+                let changeType = 'UNCHANGED';
+                let changeNoteTag = '';
+                let changeDetails = [];
+
+                if (!dbMatch) {
+                    // 🟩 SINH VIÊN MỚI BỔ SUNG
+                    changeType = 'NEW';
+                    changeNoteTag = '[MỚI BỔ SUNG]';
+                    changeDetails.push('Sinh viên mới bổ sung vào danh sách');
+                    changeSummaryRows.push({
+                        status: 'MỚI BỔ SUNG',
+                        type: 'NEW',
+                        old_stt: '-',
+                        new_stt: newStt,
+                        student_id: String(item.student_id).trim(),
+                        full_name: cleanFullName,
+                        detail: 'Chưa có trong danh sách lớp cũ trên hệ thống'
+                    });
+                } else {
+                    if (dbMatch.old_stt !== newStt) {
+                        changeDetails.push(`Đổi STT: ${dbMatch.old_stt} → ${newStt}`);
+                    }
+                    let oldNameNorm = String(dbMatch.full_name || "").trim().replace(/\s+/g, ' ').toLowerCase();
+                    let newNameNorm = String(cleanFullName || "").trim().replace(/\s+/g, ' ').toLowerCase();
+                    if (oldNameNorm && newNameNorm && oldNameNorm !== newNameNorm) {
+                        changeDetails.push(`Đổi họ tên: "${dbMatch.full_name}" → "${cleanFullName}"`);
+                    }
+                    if (item.ngay_sinh && dbMatch.ngay_sinh && String(item.ngay_sinh).trim() !== String(dbMatch.ngay_sinh).trim()) {
+                        changeDetails.push(`Sửa ngày sinh: ${dbMatch.ngay_sinh} → ${item.ngay_sinh}`);
+                    }
+                    if (item.nganh_hoc && dbMatch.nganh_hoc && String(item.nganh_hoc).trim() !== String(dbMatch.nganh_hoc).trim()) {
+                        changeDetails.push(`Đổi ngành: ${dbMatch.nganh_hoc} → ${item.nganh_hoc}`);
+                    }
+
+                    if (changeDetails.length > 0) {
+                        // 🟨 SINH VIÊN CÓ THAY ĐỔI STT / THÔNG TIN
+                        changeType = 'MODIFIED';
+                        changeNoteTag = `[${changeDetails.join('; ')}]`;
+                        changeSummaryRows.push({
+                            status: 'THAY ĐỔI',
+                            type: 'MODIFIED',
+                            old_stt: dbMatch.old_stt,
+                            new_stt: newStt,
+                            student_id: String(item.student_id).trim(),
+                            full_name: cleanFullName,
+                            detail: changeDetails.join('; ')
+                        });
+                    }
+                }
+
+                return {
+                    stt: newStt,
+                    student_id: String(item.student_id).trim(),
+                    ho: ho,
+                    ten: ten,
+                    full_name: cleanFullName,
+                    ngay_sinh: item.ngay_sinh || dbMatch?.ngay_sinh || "",
+                    khoa_hoc: item.khoa_hoc || dbMatch?.khoa_hoc || "",
+                    nganh_hoc: item.nganh_hoc || dbMatch?.nganh_hoc || "",
+                    thoi_diem_dang_ky: item.thoi_diem_dang_ky || dbMatch?.thoi_diem_dang_ky || "",
+                    lan_hoc: item.lan_hoc || "",
+                    existing_cc: item.existing_cc || "",
+                    existing_note: item.existing_note || "",
+                    is_in_db: Boolean(dbMatch),
+                    changeType: changeType,
+                    changeNoteTag: changeNoteTag
+                };
+            });
+
+            // 🟥 SINH VIÊN ĐÃ RÚT KHỎI FILE EXCEL MỚI
+            dbStudents.forEach((oldU) => {
+                let key = String(oldU.student_id || "").trim().toLowerCase();
+                if (key && !seenKeys.has(key)) {
+                    let parts = (oldU.full_name || "").trim().split(/\s+/);
+                    let ten = parts.length > 0 ? parts.pop() : "";
+                    let ho = parts.join(' ');
+                    removedStudents.push({
+                        stt: oldU.old_stt,
+                        student_id: String(oldU.student_id).trim(),
+                        ho: ho,
+                        ten: ten,
+                        full_name: oldU.full_name || "",
+                        ngay_sinh: oldU.ngay_sinh || "",
+                        khoa_hoc: oldU.khoa_hoc || "",
+                        nganh_hoc: oldU.nganh_hoc || "",
+                        thoi_diem_dang_ky: oldU.thoi_diem_dang_ky || "",
+                        lan_hoc: "",
+                        existing_cc: "",
+                        existing_note: "",
+                        changeType: 'REMOVED',
+                        changeNoteTag: `[ĐÃ RÚT / KHÔNG CÓ TRONG FILE MỚI - STT cũ: ${oldU.old_stt}]`
+                    });
+                    changeSummaryRows.push({
+                        status: 'ĐÃ RÚT TÊN',
+                        type: 'REMOVED',
+                        old_stt: oldU.old_stt,
+                        new_stt: '-',
+                        student_id: String(oldU.student_id).trim(),
+                        full_name: oldU.full_name || "",
+                        detail: 'Có trên danh sách cũ nhưng không còn trong file Excel mới'
+                    });
+                }
+            });
+
+            // Đồng bộ thêm SV bổ sung vào DB nếu người dùng chọn
+            if (syncRosterToDb) {
+                let missingUsers = finalStudents
+                    .filter(s => !s.is_in_db)
+                    .map(s => ({
+                        student_id: s.student_id,
+                        password: `${s.student_id}_${classCode}`,
+                        full_name: s.full_name,
+                        role: 'medical',
+                        class_code: classCode,
+                        ngay_sinh: s.ngay_sinh,
+                        khoa_hoc: s.khoa_hoc,
+                        nganh_hoc: s.nganh_hoc,
+                        thoi_diem_dang_ky: s.thoi_diem_dang_ky
+                    }));
+                if (missingUsers.length > 0) {
+                    await clientDb.from('users').upsert(missingUsers, { onConflict: 'student_id' });
+                }
+            }
+        } else {
+            // Dự phòng: Xuất theo danh sách cũ trên hệ thống
+            if (dbStudents.length === 0) {
+                return window.show_toast("⚠️ Lớp này chưa có sinh viên!", true);
+            }
+            finalStudents = dbStudents.map((u, idx) => {
+                let parts = (u.full_name || "").trim().split(/\s+/);
+                let ten = parts.length > 0 ? parts.pop() : "";
+                let ho = parts.join(' ');
+                return {
+                    stt: idx + 1,
+                    student_id: String(u.student_id).trim(),
+                    ho: ho,
+                    ten: ten,
+                    full_name: u.full_name || "",
+                    ngay_sinh: u.ngay_sinh || "",
+                    khoa_hoc: u.khoa_hoc || "",
+                    nganh_hoc: u.nganh_hoc || "",
+                    thoi_diem_dang_ky: u.thoi_diem_dang_ky || "",
+                    lan_hoc: "",
+                    existing_cc: "",
+                    existing_note: "",
+                    changeType: 'UNCHANGED',
+                    changeNoteTag: ''
+                };
+            });
+        }
+
+        // Lấy kết quả thi của cả sinh viên hiện tại lẫn sinh viên đã rút
+        const combinedAllStudents = [...finalStudents, ...removedStudents];
+        const studentIdsRaw = combinedAllStudents.map(s => s.student_id);
         const studentIdsLower = studentIdsRaw.map(id => id.toLowerCase());
         const studentIdsUpper = studentIdsRaw.map(id => id.toUpperCase());
         const allPossibleIds = [...new Set([...studentIdsRaw, ...studentIdsLower, ...studentIdsUpper])];
 
-        // 2. Lấy toàn bộ kết quả thi của sinh viên trong lớp
+        // 2. Lấy toàn bộ kết quả thi
         const { data: examResults, error: errResults } = await clientDb
             .from('exam_results')
             .select('exam_code, student_id, score, is_submitted, client_status, submitted_at')
             .in('student_id', allPossibleIds);
         if (errResults) throw errResults;
 
-        // 3. Tìm thời điểm nộp bài sớm nhất của từng mã đề (dùng làm mốc thời gian dự phòng nếu đề bị xóa hoặc không có auto_open)
+        // 3. Mốc thời gian nộp bài sớm nhất
         let earliestSubmitMap = {};
         (examResults || []).forEach(r => {
             if (r.exam_code && r.submitted_at) {
@@ -4627,7 +5034,7 @@ window.export_class_scores_excel = async function(classCode) {
             }
         });
 
-        // 4. Lấy thông tin các Đề thi từ bảng online_exams
+        // 4. Lấy thông tin các Đề thi
         const examCodes = [...new Set((examResults || []).map(r => r.exam_code).filter(Boolean))];
         let orderedExams = [];
 
@@ -4636,13 +5043,9 @@ window.export_class_scores_excel = async function(classCode) {
                 .from('online_exams')
                 .select('*')
                 .in('exam_code', examCodes);
-            
-            if (!errExams && exams) {
-                orderedExams = exams;
-            }
+            if (!errExams && exams) orderedExams = exams;
         }
 
-        // Bổ sung những mã đề có điểm trong exam_results nhưng đã bị xóa khỏi bảng online_exams
         examCodes.forEach(code => {
             if (!orderedExams.find(e => e.exam_code === code)) {
                 orderedExams.push({
@@ -4653,7 +5056,6 @@ window.export_class_scores_excel = async function(classCode) {
             }
         });
 
-        // 🌟 SẮP XẾP CÁC KỲ THI THEO THỨ TỰ THỜI GIAN: CŨ NHẤT Đứng Đầu (KT1) -> MỚI NHẤT Đứng Sau
         const getExamTimestamp = (ex) => {
             let rawTime = ex.auto_open || ex.autoOpen || ex.created_at || ex.createdAt || earliestSubmitMap[ex.exam_code] || 0;
             let ms = new Date(rawTime).getTime();
@@ -4661,85 +5063,67 @@ window.export_class_scores_excel = async function(classCode) {
         };
         orderedExams.sort((a, b) => getExamTimestamp(a) - getExamTimestamp(b));
 
-        // 5. Gán thứ tự cột điểm: Cũ nhất là KT1 -> KT2 -> KT3 -> KT4 -> KT5 -> QTHT
+        // 5. Gán cột điểm: CC -> KT1, KT2, ..., KT5, KT6... (không giới hạn) -> QTHT
         let examInfoMap = {};
-        const chronoSlots = ['K1', 'K2', 'K3', 'K4', 'K5', 'THI'];
-        let slotLabels = { 'C': 'CC', 'K1': 'KT1', 'K2': 'KT2', 'K3': 'KT3', 'K4': 'KT4', 'K5': 'KT5', 'THI': 'QTHT' };
-        let ktIndex = 0;
+        let ktCount = 0;
 
-        orderedExams.forEach((ex, idx) => {
+        orderedExams.forEach((ex) => {
             let nameStr = String(ex.exam_name || ex.examName || ex.exam_code || "").trim();
             let upperName = nameStr.toUpperCase();
 
-            // Lấy thời gian thi và số phút làm bài
             let rawExamDate = ex.auto_open || ex.autoOpen || ex.created_at || ex.createdAt || (earliestSubmitMap[ex.exam_code] ? new Date(earliestSubmitMap[ex.exam_code]).toISOString() : null);
             let dateFormatted = formatExamDate(rawExamDate);
             let durationMins = ex.time_limit || ex.timeLimit || ex.duration || null;
             let durationText = durationMins ? `${durationMins} phút` : "Không giới hạn";
 
-            // Nếu tên đề ghi rõ Chuyên cần (CC) thì vào cột CC, còn lại xếp lần lượt KT1 -> KT2 -> KT3... theo thời gian
-            let assignedSlot = 'K1';
-            let displayLabel = `KT${idx + 1}`;
+            let assignedSlot = '';
+            let displayLabel = '';
 
             if (upperName.includes('CHUYÊN CẦN') || upperName.includes('CHUYEN CAN') || /^CC\b/.test(upperName)) {
                 assignedSlot = 'C';
                 displayLabel = 'CC';
+            } else if (upperName.includes('QTHT') || upperName.includes('QUÁ TRÌNH HỌC TẬP') || upperName.includes('QUA TRINH HOC TAP')) {
+                assignedSlot = 'THI';
+                displayLabel = 'QTHT';
             } else {
-                assignedSlot = chronoSlots[ktIndex] || 'THI'; // Nếu quá 6 lần thi thì dồn vào cột cuối
-                displayLabel = slotLabels[assignedSlot] || `KT${ktIndex + 1}`;
-                ktIndex++;
+                ktCount++;
+                assignedSlot = `K${ktCount}`;
+                displayLabel = `KT${ktCount}`;
             }
 
             examInfoMap[ex.exam_code] = {
                 code: ex.exam_code,
                 name: nameStr,
                 assignedSlot: assignedSlot,
-                displayLabel: displayLabel, // VD: "KT1", "KT2"...
+                displayLabel: displayLabel,
                 dateStr: dateFormatted,
-                durationStr: durationText,
-                // Chuỗi mô tả chuẩn cho cột Ghi chú: "KT1: 15/10/2026 08:00 (45 phút - Tên đề)"
-                metaNote: `${displayLabel}: ${dateFormatted}, ${durationText} (${nameStr})`
+                durationStr: durationText
             };
         });
 
-        // Sắp xếp danh sách sinh viên A-Z theo Tên
-        students.sort((a, b) => {
-            let nameA = (a.full_name || "").trim().split(' ').pop().toLowerCase();
-            let nameB = (b.full_name || "").trim().split(' ').pop().toLowerCase();
-            return nameA.localeCompare(nameB, 'vi');
-        });
+        // Luôn giữ tối thiểu 5 cột KT1..KT5; nếu có KT6, KT7... thì tự mở rộng thêm
+        const totalKtCols = Math.max(5, ktCount);
+        const ktSlotKeys = Array.from({ length: totalKtCols }, (_, i) => `K${i + 1}`);
+        const ktSlotHeaders = Array.from({ length: totalKtCols }, (_, i) => `Điểm KT${i + 1}`);
 
-        // 6. Tạo dữ liệu cho SHEET 1 (Biểu mẫu Đào tạo) & SHEET 2 (Chi tiết toàn bộ các lần thi)
-        let sheet1Data = [];
-        let sheet2Data = [];
-
-        students.forEach((u, index) => {
-            let parts = (u.full_name || "").trim().split(' ');
-            let ten = parts.length > 0 ? parts.pop() : "";
-            let ho = parts.join(' ');
-            let stdIdClean = String(u.student_id).trim();
-
+        // 6. Tính toán trước dữ liệu điểm & mảng điểm tăng dần của từng sinh viên
+        const computeStudentScoreProfile = (u) => {
+            let stdIdClean = u.student_id;
             let myScores = (examResults || []).filter(r => String(r.student_id).trim().toLowerCase() === stdIdClean.toLowerCase());
             
-            let scoreCols = { 'C': '', 'K1': '', 'K2': '', 'K3': '', 'K4': '', 'K5': '', 'THI': '' };
+            let initCC = (u.existing_cc !== "" && !isNaN(Number(u.existing_cc))) ? Number(u.existing_cc) : u.existing_cc;
+            let scoreCols = { 'C': initCC, 'THI': '' };
+            ktSlotKeys.forEach(k => { scoreCols[k] = ''; });
             let noteDetails = [];
             let validScoresList = [];
-
-            let rowSheet2 = {
-                "STT": index + 1,
-                "Mã sinh viên": stdIdClean,
-                "Họ và Tên": u.full_name || "",
-                "Lớp": classCode
-            };
+            let extraExamCols = [];
 
             orderedExams.forEach((ex) => {
                 let info = examInfoMap[ex.exam_code];
-                let colTitle = `${info.displayLabel} - ${info.name} (${info.dateStr}, ${info.durationStr})`;
                 let rec = myScores.find(r => r.exam_code === ex.exam_code);
 
                 if (rec && (rec.is_submitted || rec.score !== null)) {
                     let numScore = parseFloat(rec.score);
-                    // Lấy giờ nộp bài thực tế của sinh viên (nếu muốn hiển thị giờ thi chính xác của từng em)
                     let studentExamTime = rec.submitted_at ? formatExamDate(rec.submitted_at) : info.dateStr;
 
                     if (!isNaN(numScore) && numScore >= 0) {
@@ -4749,80 +5133,776 @@ window.export_class_scores_excel = async function(classCode) {
                         let isForced = (rec.client_status && String(rec.client_status).includes('Đã thu bài'));
                         let statusExtra = isForced ? ', Thu bài' : '';
 
-                        // Ghi chú theo đúng cấu trúc thầy yêu cầu: (KT1: thời gian thi, số phút...)
                         noteDetails.push(`${info.displayLabel}: ${studentExamTime}, ${info.durationStr}${statusExtra}`);
-                        rowSheet2[colTitle] = numScore;
+                        extraExamCols.push(numScore);
                     } else if (numScore === -1) {
                         noteDetails.push(`${info.displayLabel}: Vắng thi (${info.dateStr})`);
-                        rowSheet2[colTitle] = "Vắng (-1)";
+                        extraExamCols.push("Vắng (-1)");
+                    } else {
+                        extraExamCols.push("");
                     }
                 } else {
-                    rowSheet2[colTitle] = "";
+                    extraExamCols.push("");
                 }
             });
 
-            // Nếu sinh viên chưa thi bài nào nhưng lớp đã có đề thi -> Ghi thông tin đề chung vào Ghi chú hoặc để trống
-            let finalNoteStr = noteDetails.length > 0 ? `(${noteDetails.join(" | ")})` : "";
+            // Sắp xếp toàn bộ điểm hợp lệ theo thứ tự TĂNG DẦN (thấp nhất -> cao nhất)
+            let sortedScoresAsc = [...validScoresList].sort((a, b) => a - b);
 
-            rowSheet2["Số lần đã thi"] = validScoresList.length;
-            rowSheet2["Điểm TB các lần"] = validScoresList.length > 0 
-                ? parseFloat((validScoresList.reduce((a, b) => a + b, 0) / validScoresList.length).toFixed(2)) 
+            let partsNote = [];
+            if (u.changeNoteTag) partsNote.push(u.changeNoteTag);
+            if (noteDetails.length > 0) partsNote.push(`(${noteDetails.join(" | ")})`);
+            else if (u.existing_note) partsNote.push(u.existing_note);
+            let finalNoteStr = partsNote.join(" ");
+
+            let lanHocVal = u.lan_hoc !== "" ? u.lan_hoc : (validScoresList.length > 0 ? validScoresList.length : 1);
+            let avgScore = validScoresList.length > 0
+                ? parseFloat((validScoresList.reduce((a, b) => a + b, 0) / validScoresList.length).toFixed(2))
                 : "";
-            rowSheet2["Ghi chú thời gian thi"] = finalNoteStr;
 
-            sheet2Data.push(rowSheet2);
+            return {
+                u,
+                stdIdClean,
+                scoreCols,
+                extraExamCols,
+                validScoresList,
+                sortedScoresAsc,
+                lanHocVal,
+                avgScore,
+                finalNoteStr
+            };
+        };
 
-            // Đẩy vào Sheet 1 (Chuẩn 17 cột Đào tạo)
-            sheet1Data.push({
-                "STT": index + 1,
-                "Mã sinh viên": stdIdClean,
-                "Họ": ho,
-                "Tên": ten,
-                "Ngày sinh": u.ngay_sinh || "",
-                "Khóa học": u.khoa_hoc || "",
-                "Ngành học": u.nganh_hoc || "",
-                "Thời điểm đăng ký": u.thoi_diem_dang_ky || "",
-                "Lần học": validScoresList.length > 0 ? validScoresList.length : 1,
-                "Điểm CC": scoreCols['C'],
-                "Điểm KT1": scoreCols['K1'],
-                "Điểm KT2": scoreCols['K2'],
-                "Điểm KT3": scoreCols['K3'],
-                "Điểm KT4": scoreCols['K4'],
-                "Điểm KT5": scoreCols['K5'],
-                "Điểm QTHT": scoreCols['THI'],
-                "Ghi chú": finalNoteStr
-            });
+        const activeProfiles = finalStudents.map(computeStudentScoreProfile);
+        const removedProfiles = removedStudents.map(computeStudentScoreProfile);
+
+        // Xác định số cột điểm tăng dần tối đa cần tạo trong lớp
+        const maxSortedCols = [...activeProfiles, ...removedProfiles].reduce(
+            (max, p) => Math.max(max, p.sortedScoresAsc.length),
+            0
+        );
+
+        const sortedColHeaders = [];
+        for (let i = 0; i < maxSortedCols; i++) {
+            if (maxSortedCols === 1) {
+                sortedColHeaders.push("Điểm tăng dần 1 (Cao nhất)");
+            } else if (i === 0) {
+                sortedColHeaders.push("Điểm tăng dần 1 (Thấp nhất)");
+            } else if (i === maxSortedCols - 1) {
+                sortedColHeaders.push(`Điểm tăng dần ${i + 1} (Cao nhất)`);
+            } else {
+                sortedColHeaders.push(`Điểm tăng dần ${i + 1}`);
+            }
+        }
+
+        const buildFinalRows = (p) => {
+            // 🌟 CĂN PHẢI: Ưu tiên lấp đầy từ cột có điểm cao nhất (bên phải) trước
+            // Ví dụ maxSortedCols = 5, SV có 3 điểm [5.5, 6.5, 8.0] -> ["", "", 5.5, 6.5, 8.0]
+            const emptyPrefixCount = Math.max(0, maxSortedCols - p.sortedScoresAsc.length);
+            const paddedSortedScores = [
+                ...Array(emptyPrefixCount).fill(""),
+                ...p.sortedScoresAsc
+            ];
+
+            return {
+                changeType: p.u.changeType,
+                s1Row: [
+                    p.u.stt, p.stdIdClean, p.u.ho, p.u.ten, p.u.ngay_sinh, p.u.khoa_hoc, p.u.nganh_hoc,
+                    p.u.thoi_diem_dang_ky, p.lanHocVal, p.scoreCols['C'],
+                    ...ktSlotKeys.map(k => p.scoreCols[k]),
+                    p.scoreCols['THI'],
+                    ...paddedSortedScores,
+                    p.finalNoteStr
+                ],
+                s2Row: [
+                    p.u.stt, p.stdIdClean, p.u.full_name, classCode,
+                    ...p.extraExamCols,
+                    p.validScoresList.length, p.avgScore,
+                    ...paddedSortedScores,
+                    p.finalNoteStr
+                ]
+            };
+        };
+
+        // 🎨 BẢNG MÀU & STYLE EXCEL
+        const thinBorder = {
+            top: { style: "thin", color: { rgb: "CBD5E1" } },
+            bottom: { style: "thin", color: { rgb: "CBD5E1" } },
+            left: { style: "thin", color: { rgb: "CBD5E1" } },
+            right: { style: "thin", color: { rgb: "CBD5E1" } }
+        };
+
+        const headerStyle = {
+            font: { name: "Arial", sz: 10, bold: true, color: { rgb: "FFFFFF" } },
+            fill: { fgColor: { rgb: "1E293B" } },
+            alignment: { vertical: "center", horizontal: "center", wrapText: true },
+            border: thinBorder
+        };
+
+        // Màu tiêu đề riêng cho nhóm cột điểm xếp tăng dần
+        const sortedHeaderStyle = {
+            font: { name: "Arial", sz: 10, bold: true, color: { rgb: "FFFFFF" } },
+            fill: { fgColor: { rgb: "0F4C5C" } },
+            alignment: { vertical: "center", horizontal: "center", wrapText: true },
+            border: thinBorder
+        };
+
+        const getRowStyle = (changeType, colIdx, totalCols, firstCenterColIdx, highestScoreColIdx) => {
+            let bgRgb = "FFFFFF";
+            let textRgb = "111827";
+            let isBold = (highestScoreColIdx !== null && colIdx === highestScoreColIdx);
+
+            if (changeType === 'NEW') {
+                bgRgb = "DCFCE7"; // 🟩 Xanh lá nhạt
+                textRgb = "065F46";
+                isBold = isBold || (colIdx === 1 || colIdx === 2 || colIdx === 3 || colIdx === totalCols - 1);
+            } else if (changeType === 'MODIFIED') {
+                bgRgb = "FEF9C3"; // 🟨 Vàng nhạt
+                textRgb = "854D0E";
+                isBold = isBold || (colIdx === 0 || colIdx === 1 || colIdx === totalCols - 1);
+            } else if (changeType === 'REMOVED') {
+                bgRgb = "FEE2E2"; // 🟥 Đỏ hồng nhạt
+                textRgb = "991B1B";
+                isBold = isBold || (colIdx === 1 || colIdx === totalCols - 1);
+            }
+
+            let alignH = "left";
+            if (colIdx === 0 || colIdx === 1 || colIdx === 4 || (colIdx >= firstCenterColIdx && colIdx < totalCols - 1)) {
+                alignH = "center";
+            }
+
+            return {
+                font: { name: "Arial", sz: 10, bold: isBold, color: { rgb: textRgb } },
+                fill: { fgColor: { rgb: bgRgb } },
+                alignment: { vertical: "center", horizontal: alignH, wrapText: (colIdx === totalCols - 1) },
+                border: thinBorder
+            };
+        };
+
+        const applySheetStyles = (ws, rowMetaMap, headerRowsSet, totalCols, firstCenterColIdx, sortedColRange = null) => {
+            if (!ws || !ws['!ref']) return;
+            const highestScoreColIdx = sortedColRange ? sortedColRange.end : null;
+            const range = StyledXLSX.utils.decode_range(ws['!ref']);
+            for (let R = range.s.r; R <= range.e.r; ++R) {
+                for (let C = range.s.c; C <= range.e.c; ++C) {
+                    const cellAddr = StyledXLSX.utils.encode_cell({ r: R, c: C });
+                    if (!ws[cellAddr]) ws[cellAddr] = { t: 's', v: '' };
+
+                    if (headerRowsSet.has(R)) {
+                        if (sortedColRange && C >= sortedColRange.start && C <= sortedColRange.end) {
+                            ws[cellAddr].s = sortedHeaderStyle;
+                        } else {
+                            ws[cellAddr].s = headerStyle;
+                        }
+                    } else if (rowMetaMap[R]) {
+                        ws[cellAddr].s = getRowStyle(rowMetaMap[R], C, totalCols, firstCenterColIdx, highestScoreColIdx);
+                    }
+                }
+            }
+        };
+
+        // =========================================================================
+        // TẠO SHEET 1: BẢNG ĐIỂM CHÍNH THỨC (CÓ CỘT XẾP TĂNG DẦN CĂN PHẢI TRƯỚC GHI CHÚ)
+        // =========================================================================
+        const s1Headers = [
+            "STT", "Mã sinh viên", "Họ", "Tên", "Ngày sinh", "Khóa học", "Ngành học",
+            "Thời điểm đăng ký", "Lần học", "Điểm CC",
+            ...ktSlotHeaders,
+            "Điểm QTHT",
+            ...sortedColHeaders,
+            "Ghi chú"
+        ];
+
+        const s1SortedStart = 11 + totalKtCols;
+        const s1SortedRange = maxSortedCols > 0
+            ? { start: s1SortedStart, end: s1SortedStart + maxSortedCols - 1 }
+            : null;
+
+        let s1Aoa = [];
+        let s1RowMeta = {};
+        let s1HeaderRows = new Set();
+
+        s1Aoa.push([
+            "CHÚ THÍCH MÀU:",
+            "🟩 Xanh lá = SV mới bổ sung",
+            "🟨 Vàng = Đổi STT / Cập nhật thông tin",
+            "🟥 Đỏ (cuối bảng) = SV rút khỏi danh sách mới"
+        ]);
+        s1Aoa.push([]);
+        s1HeaderRows.add(s1Aoa.length);
+        s1Aoa.push(s1Headers);
+
+        activeProfiles.forEach((p) => {
+            let built = buildFinalRows(p);
+            s1RowMeta[s1Aoa.length] = built.changeType;
+            s1Aoa.push(built.s1Row);
         });
 
-        let safeClassCode = classCode.replace(/[\/\\?%*:|"<>]/g, '-');
-        const wb = XLSX.utils.book_new();
+        if (removedProfiles.length > 0) {
+            s1Aoa.push([]);
+            s1Aoa.push([`DANH SÁCH SINH VIÊN ĐÃ RÚT / KHÔNG CÒN TRONG FILE MỚI (${removedProfiles.length} SV)`]);
+            s1HeaderRows.add(s1Aoa.length);
+            s1Aoa.push(s1Headers);
 
-        // Trang 1: Biểu mẫu chuẩn Đào tạo
-        const ws1 = XLSX.utils.json_to_sheet(sheet1Data);
+            removedProfiles.forEach((p) => {
+                let built = buildFinalRows(p);
+                s1RowMeta[s1Aoa.length] = 'REMOVED';
+                s1Aoa.push(built.s1Row);
+            });
+        }
+
+        const ws1 = StyledXLSX.utils.aoa_to_sheet(s1Aoa);
+        applySheetStyles(ws1, s1RowMeta, s1HeaderRows, s1Headers.length, 8, s1SortedRange);
+
+        if (ws1['A1']) ws1['A1'].s = { font: { name: "Arial", sz: 10, bold: true } };
+        if (ws1['B1']) ws1['B1'].s = { font: { name: "Arial", sz: 10, bold: true, color: { rgb: "065F46" } }, fill: { fgColor: { rgb: "DCFCE7" } }, border: thinBorder };
+        if (ws1['C1']) ws1['C1'].s = { font: { name: "Arial", sz: 10, bold: true, color: { rgb: "854D0E" } }, fill: { fgColor: { rgb: "FEF9C3" } }, border: thinBorder };
+        if (ws1['D1']) ws1['D1'].s = { font: { name: "Arial", sz: 10, bold: true, color: { rgb: "991B1B" } }, fill: { fgColor: { rgb: "FEE2E2" } }, border: thinBorder };
+
         ws1['!cols'] = [
-            { wch: 5 }, { wch: 15 }, { wch: 22 }, { wch: 10 }, 
-            { wch: 12 }, { wch: 12 }, { wch: 18 }, { wch: 18 }, { wch: 8 },
-            { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 10 },
-            { wch: 55 } // Cột Ghi chú rộng rãi để hiển thị rõ (KT1: ngày giờ, số phút...)
+            { wch: 6 }, { wch: 16 }, { wch: 22 }, { wch: 11 },
+            { wch: 13 }, { wch: 12 }, { wch: 20 }, { wch: 18 }, { wch: 9 },
+            { wch: 9 },
+            ...ktSlotHeaders.map(() => ({ wch: 9 })),
+            { wch: 11 },
+            ...sortedColHeaders.map(() => ({ wch: 16 })),
+            { wch: 60 }
         ];
-        XLSX.utils.book_append_sheet(wb, ws1, ("Diem_" + safeClassCode).substring(0, 31));
 
-        // Trang 2: Bảng tổng hợp toàn bộ các lần thi (kèm tên đề và thời lượng trên tiêu đề cột)
-        const ws2 = XLSX.utils.json_to_sheet(sheet2Data);
-        ws2['!cols'] = [{ wch: 5 }, { wch: 15 }, { wch: 25 }, { wch: 12 }];
-        XLSX.utils.book_append_sheet(wb, ws2, "ToanBo_CacLanThi");
+        // =========================================================================
+        // TẠO SHEET 2: CHI TIẾT TOÀN BỘ CÁC LẦN THI (CŨNG CÓ CỘT XẾP TĂNG DẦN CĂN PHẢI)
+        // =========================================================================
+        const s2ExamTitles = orderedExams.map(ex => {
+            let info = examInfoMap[ex.exam_code];
+            return `${info.displayLabel} - ${info.name} (${info.dateStr}, ${info.durationStr})`;
+        });
+        const s2Headers = [
+            "STT", "Mã sinh viên", "Họ và Tên", "Lớp",
+            ...s2ExamTitles,
+            "Số lần đã thi", "Điểm TB các lần",
+            ...sortedColHeaders,
+            "Ghi chú thời gian & biến động"
+        ];
 
-        XLSX.writeFile(wb, `Bang_Diem_Tong_Hop_${safeClassCode}.xlsx`);
+        const s2SortedStart = 4 + s2ExamTitles.length + 2;
+        const s2SortedRange = maxSortedCols > 0
+            ? { start: s2SortedStart, end: s2SortedStart + maxSortedCols - 1 }
+            : null;
 
-        if (isMobile && !isInAppBrowser) {
-            window.show_toast(`✅ Đã xuất ${orderedExams.length} lần thi (KT1 -> KT${orderedExams.length})!`, false);
-        } else if (!isInAppBrowser) {
-            window.show_toast(`✅ Xuất thành công ${orderedExams.length} lần thi theo đúng thứ tự thời gian (KT1 -> KT${orderedExams.length})!`);
+        let s2Aoa = [s2Headers];
+        let s2RowMeta = {};
+        let s2HeaderRows = new Set([0]);
+
+        activeProfiles.forEach((p) => {
+            let built = buildFinalRows(p);
+            s2RowMeta[s2Aoa.length] = built.changeType;
+            s2Aoa.push(built.s2Row);
+        });
+
+        removedProfiles.forEach((p) => {
+            let built = buildFinalRows(p);
+            s2RowMeta[s2Aoa.length] = 'REMOVED';
+            s2Aoa.push(built.s2Row);
+        });
+
+        const ws2 = StyledXLSX.utils.aoa_to_sheet(s2Aoa);
+        applySheetStyles(ws2, s2RowMeta, s2HeaderRows, s2Headers.length, 4, s2SortedRange);
+        ws2['!cols'] = [
+            { wch: 6 }, { wch: 16 }, { wch: 26 }, { wch: 13 },
+            ...s2ExamTitles.map(() => ({ wch: 18 })),
+            { wch: 14 }, { wch: 15 },
+            ...sortedColHeaders.map(() => ({ wch: 16 })),
+            { wch: 60 }
+        ];
+
+        // =========================================================================
+        // XUẤT WORKBOOK
+        // =========================================================================
+        let safeClassCode = classCode.replace(/[\/\\?%*:|"<>]/g, '-');
+        const wb = StyledXLSX.utils.book_new();
+        StyledXLSX.utils.book_append_sheet(wb, ws1, ("Diem_" + safeClassCode).substring(0, 31));
+        StyledXLSX.utils.book_append_sheet(wb, ws2, "ToanBo_CacLanThi");
+
+        if (changeSummaryRows.length > 0) {
+            const s3Headers = ["Trạng thái biến động", "STT cũ", "STT mới", "Mã sinh viên", "Họ và Tên", "Chi tiết lưu ý"];
+            let s3Aoa = [s3Headers];
+            let s3RowMeta = {};
+            changeSummaryRows.forEach(item => {
+                s3RowMeta[s3Aoa.length] = item.type;
+                s3Aoa.push([item.status, item.old_stt, item.new_stt, item.student_id, item.full_name, item.detail]);
+            });
+            const ws3 = StyledXLSX.utils.aoa_to_sheet(s3Aoa);
+            applySheetStyles(ws3, s3RowMeta, new Set([0]), s3Headers.length, 1);
+            ws3['!cols'] = [{ wch: 20 }, { wch: 10 }, { wch: 10 }, { wch: 16 }, { wch: 26 }, { wch: 52 }];
+            StyledXLSX.utils.book_append_sheet(wb, ws3, "BienDong_DanhSach");
+        }
+
+        StyledXLSX.writeFile(wb, `Bang_Diem_Tong_Hop_${safeClassCode}.xlsx`);
+
+        if (!isInAppBrowser) {
+            let changeMsg = changeSummaryRows.length > 0
+                ? ` (Đã bôi màu ${changeSummaryRows.length} SV biến động)`
+                : "";
+            window.show_toast(`✅ Đã xuất bảng điểm cho ${finalStudents.length} SV${changeMsg}!`, false);
         }
 
     } catch (err) {
         console.error("Lỗi xuất Excel:", err);
         window.show_toast("❌ Lỗi xuất file: " + err.message, true);
+    }
+};
+
+// =========================================================================
+// 📥 NHẬP ĐIỂM TỪ FILE EXCEL CŨ VÀO LỚP (ĐỐI CHIẾU MÃ SV + HỌ TÊN + LỚP)
+// Hỗ trợ cả 2 định dạng:
+//   - Dạng 1 (4 cột): A = STT | B = Mã SV | C = Họ tên | D = Điểm
+//   - Dạng 2 (5 cột): A = STT | B = Mã SV | C = Họ | D = Tên | E = Điểm
+// =========================================================================
+window.open_import_class_scores_modal = function(classCode) {
+    let modalId = 'import_class_scores_modal';
+    let oldModal = document.getElementById(modalId);
+    if (oldModal) oldModal.remove();
+
+    window._import_scores_preview_state = null;
+
+    let modalHtml = `
+    <div id="${modalId}" class="position-fixed top-0 start-0 w-100 h-100 d-flex flex-column animate__animated animate__fadeIn" style="background: #212529; z-index: 99999; overflow: hidden;">
+        
+        <!-- HEADER -->
+        <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark flex-shrink-0">
+            <button type="button" class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 shadow-none bg-transparent border-0" onclick="document.getElementById('${modalId}').remove()">
+                <i class="bi bi-chevron-left fs-4"></i><span class="ms-1">Thoát</span>
+            </button>
+            <h6 class="text-white fw-bold mb-0 text-center flex-grow-1 text-truncate px-2 text-uppercase" style="font-size: 1.05rem; letter-spacing: 0.5px;">
+                NHẬP ĐIỂM EXCEL VÀO LỚP ${classCode}
+            </h6>
+            <div style="width: 60px;"></div>
+        </div>
+
+        <!-- BODY -->
+        <div class="flex-grow-1 overflow-auto p-3">
+            <div class="mx-auto w-100" style="max-width: 780px;">
+                <div class="p-3 rounded-4 border border-secondary mb-3" style="background: #1a1d20;">
+                    <div class="row g-3">
+                        <div class="col-12">
+                            <label class="form-label text-info small fw-bold mb-1">
+                                <i class="bi bi-file-earmark-excel-fill me-1"></i> 1. Chọn file Excel bảng điểm cũ (.xlsx, .xls)
+                            </label>
+                            <input type="file" id="import_scores_file_input" class="form-control bg-dark text-white border-secondary" style="border-radius: 12px; padding: 10px 14px;" accept=".xlsx, .xls, .csv" onchange="window.preview_import_class_scores(this, '${classCode}')">
+                            <div class="text-white-50 mt-1" style="font-size: 0.75rem;">
+                                Tự động nhận diện cả 2 dạng: <b>(A: STT, B: Mã SV, C: Họ tên, D: Điểm)</b> hoặc <b>(A: STT, B: Mã SV, C: Họ, D: Tên, E: Điểm)</b>.
+                            </div>
+                        </div>
+
+                        <div class="col-12 col-md-6">
+                            <label class="form-label text-warning small fw-bold mb-1">
+                                <i class="bi bi-tag-fill me-1"></i> 2. Mã bài thi / Cột điểm (tự tách từ file)
+                            </label>
+                            <input type="text" id="import_scores_exam_code" class="form-control bg-dark text-white border-secondary fw-bold font-monospace" style="border-radius: 10px;" placeholder="VD: DE_400457" oninput="window.update_import_exam_code_preview()">
+                        </div>
+
+                        <div class="col-12 col-md-6">
+                            <label class="form-label text-warning small fw-bold mb-1">
+                                <i class="bi bi-calendar-event me-1"></i> 3. Ngày thi (để xếp thứ tự KT1 → KT5)
+                            </label>
+                            <input type="date" id="import_scores_exam_date" class="form-control bg-dark text-white border-secondary" style="border-radius: 10px;">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- KHU VỰC HIỂN THỊ KẾT QUẢ ĐỐI CHIẾU -->
+                <div id="import_scores_result_area" class="d-none">
+                    <!-- Thẻ thống kê -->
+                    <div class="row g-2 mb-3 text-center">
+                        <div class="col-4">
+                            <div class="p-2 rounded-3" style="background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.4);">
+                                <div class="text-success fw-bold fs-5" id="imp_stat_valid">0</div>
+                                <div class="text-white-50" style="font-size: 0.72rem;">Khớp hợp lệ (Sẽ nhập)</div>
+                            </div>
+                        </div>
+                        <div class="col-4">
+                            <div class="p-2 rounded-3" style="background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.4);">
+                                <div class="text-warning fw-bold fs-5" id="imp_stat_blank">0</div>
+                                <div class="text-white-50" style="font-size: 0.72rem;">Trống điểm (Bỏ qua)</div>
+                            </div>
+                        </div>
+                        <div class="col-4">
+                            <div class="p-2 rounded-3" style="background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4);">
+                                <div class="text-danger fw-bold fs-5" id="imp_stat_error">0</div>
+                                <div class="text-white-50" style="font-size: 0.72rem;">Sai tên / Sai lớp</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Bảng cảnh báo lỗi nếu có -->
+                    <div id="imp_error_alert_box" class="alert alert-danger py-2 px-3 small d-none" style="border-radius: 12px;"></div>
+
+                    <!-- Bảng chi tiết từng dòng -->
+                    <div class="table-responsive rounded-3 border border-secondary" style="max-height: 360px; background: #121416;">
+                        <table class="table table-dark table-hover table-sm align-middle mb-0" style="font-size: 0.8rem;">
+                            <thead class="sticky-top bg-dark">
+                                <tr>
+                                    <th class="text-center">Dòng</th>
+                                    <th>Mã SV</th>
+                                    <th>Họ tên trong file</th>
+                                    <th class="text-center">Điểm</th>
+                                    <th>Kết quả đối chiếu lớp ${classCode}</th>
+                                </tr>
+                            </thead>
+                            <tbody id="import_scores_preview_tbody"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- FOOTER -->
+        <div class="border-top border-secondary bg-dark flex-shrink-0 d-flex w-100 mt-auto">
+            <button type="button" class="btn fw-bold py-3 flex-grow-1 text-danger bg-transparent border-0 border-end border-secondary" style="border-radius: 0;" onclick="document.getElementById('${modalId}').remove()">
+                HỦY BỎ
+            </button>
+            <button type="button" id="btn_confirm_import_scores" class="btn fw-bold py-3 flex-grow-1 text-info bg-transparent border-0" style="border-radius: 0;" onclick="window.confirm_import_class_scores('${classCode}')">
+                <i class="bi bi-check-circle-fill me-1"></i> XÁC NHẬN NHẬP ĐIỂM HỢP LỆ
+            </button>
+        </div>
+    </div>`;
+
+    document.body.insertAdjacentHTML('beforeend', modalHtml);
+};
+
+// Hàm chuẩn hóa chuỗi tiếng Việt để so sánh Họ & Tên chính xác tuyệt đối
+window._normalize_vn_name = function(str) {
+    return String(str || "")
+        .normalize('NFC')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+};
+
+// Đọc file Excel và kiểm tra chéo với danh sách sinh viên của lớp trên Supabase
+window.preview_import_class_scores = async function(input, classCode) {
+    const file = input.files && input.files[0];
+    const resultArea = document.getElementById('import_scores_result_area');
+    const tbody = document.getElementById('import_scores_preview_tbody');
+    const errBox = document.getElementById('imp_error_alert_box');
+
+    if (!file) {
+        window._import_scores_preview_state = null;
+        if (resultArea) resultArea.classList.add('d-none');
+        return;
+    }
+
+    window.show_toast("<span class='spinner-border spinner-border-sm me-2'></span> Đang đọc file và đối chiếu danh sách lớp...", false);
+
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+
+        // 1. Lấy toàn bộ sinh viên trên hệ thống để biết SV thuộc lớp nào (kiểm tra đúng lớp + sai lớp)
+        const { data: allUsers, error: errUsers } = await clientDb
+            .from('users')
+            .select('student_id, full_name, class_code');
+        if (errUsers) throw errUsers;
+
+        let classStudentMap = {}; // SV thuộc đúng lớp classCode
+        let otherClassMap = {};   // SV thuộc lớp khác
+
+        (allUsers || []).forEach(u => {
+            if (!u.student_id) return;
+            let key = String(u.student_id).trim().toLowerCase();
+            if (String(u.class_code || '').trim().toUpperCase() === String(classCode).trim().toUpperCase()) {
+                classStudentMap[key] = u;
+            } else {
+                otherClassMap[key] = u;
+            }
+        });
+
+        // 2. Đọc file Excel
+        const arrayBuffer = await file.arrayBuffer();
+        const workbook = XLSX.read(new Uint8Array(arrayBuffer), { type: 'array' });
+        const sheet = workbook.Sheets[workbook.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+
+        if (!rows || rows.length < 2) {
+            return window.show_toast("⚠️ File Excel trống hoặc không có dữ liệu!", true);
+        }
+
+        // Tìm dòng tiêu đề (dòng có "Mã SV" / "Mã sinh viên" ở cột B hoặc các cột đầu)
+        let headerIdx = 0;
+        for (let i = 0; i < Math.min(rows.length, 10); i++) {
+            let joined = rows[i].map(c => String(c || "").trim().toLowerCase()).join("|");
+            if (joined.includes("mã sv") || joined.includes("ma sv") || joined.includes("mã sinh viên") || joined.includes("masv")) {
+                headerIdx = i;
+                break;
+            }
+        }
+
+        const headerRow = rows[headerIdx].map(c => String(c || "").trim());
+
+        // 3. Tự động nhận diện 2 cấu trúc cột:
+        //    - Dạng 4 cột: A(0)=STT, B(1)=Mã SV, C(2)=Họ tên, D(3)=Điểm
+        //    - Dạng 5 cột: A(0)=STT, B(1)=Mã SV, C(2)=Họ, D(3)=Tên, E(4)=Điểm
+        const colCHeader = (headerRow[2] || "").toLowerCase();
+        const colDHeader = (headerRow[3] || "").toLowerCase();
+        const colEHeader = (headerRow[4] || "").toLowerCase();
+
+        let isSplitNameLayout = false;
+        if (
+            (colCHeader === 'họ' || colCHeader === 'ho' || colCHeader.includes('họ đệm')) &&
+            (colDHeader === 'tên' || colDHeader === 'ten')
+        ) {
+            isSplitNameLayout = true;
+        } else if (
+            headerRow.length >= 5 &&
+            (colEHeader.includes('điểm') || colEHeader.includes('diem') || colEHeader.includes('de_')) &&
+            !colDHeader.includes('điểm') && !colDHeader.includes('diem') && !colDHeader.includes('de_')
+        ) {
+            isSplitNameLayout = true;
+        }
+
+        const scoreColIdx = isSplitNameLayout ? 4 : 3;
+        const scoreHeaderText = headerRow[scoreColIdx] || "";
+
+        // 4. Tự động trích xuất Mã đề & Ngày thi từ tiêu đề cột điểm (VD: "Điểm DE_400457 (10/11/2026)") hoặc tên file
+        let extractedExamCode = "";
+        let codeMatch = scoreHeaderText.match(/(DE_[A-Za-z0-9_-]+)/i) || file.name.match(/(DE_[A-Za-z0-9_-]+)/i);
+        if (codeMatch) {
+            extractedExamCode = codeMatch[1].toUpperCase();
+        } else {
+            extractedExamCode = `IMPORT_${classCode}_${Date.now().toString().slice(-6)}`;
+        }
+
+        let extractedIsoDate = "";
+        let dateMatch = scoreHeaderText.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
+        if (dateMatch) {
+            let dd = dateMatch[1].padStart(2, '0');
+            let mm = dateMatch[2].padStart(2, '0');
+            let yyyy = dateMatch[3];
+            extractedIsoDate = `${yyyy}-${mm}-${dd}`;
+        } else {
+            extractedIsoDate = new Date().toISOString().slice(0, 10);
+        }
+
+        const codeInputEl = document.getElementById('import_scores_exam_code');
+        const dateInputEl = document.getElementById('import_scores_exam_date');
+        if (codeInputEl) codeInputEl.value = extractedExamCode;
+        if (dateInputEl) dateInputEl.value = extractedIsoDate;
+
+        // 5. Duyệt từng dòng sinh viên từ sau dòng tiêu đề
+        let validRecords = [];
+        let blankCount = 0;
+        let errorRecords = [];
+        let previewHtmlRows = [];
+
+        for (let r = headerIdx + 1; r < rows.length; r++) {
+            const row = rows[r];
+            if (!row || row.length === 0) continue;
+
+            const rawMaSV = String(row[1] ?? "").trim();
+            const rawFullName = isSplitNameLayout
+                ? `${String(row[2] ?? "").trim()} ${String(row[3] ?? "").trim()}`.replace(/\s+/g, ' ').trim()
+                : String(row[2] ?? "").replace(/\s+/g, ' ').trim();
+            const rawScoreCell = row[scoreColIdx];
+
+            // Bỏ qua dòng trống hoàn toàn
+            if (!rawMaSV && !rawFullName) continue;
+
+            const excelRowNum = r + 1;
+            const key = rawMaSV.toLowerCase();
+            const matchedUser = classStudentMap[key];
+
+            // Kiểm tra điều kiện 1 & 2: Đúng Mã SV và đúng Lớp
+            if (!matchedUser) {
+                let reason = "";
+                if (!rawMaSV) {
+                    reason = "Thiếu Mã sinh viên ở cột B";
+                } else if (otherClassMap[key]) {
+                    let otherCls = otherClassMap[key].class_code || "Chưa phân lớp";
+                    reason = `Sai lớp! Mã SV thuộc lớp "${otherCls}" (không thuộc ${classCode})`;
+                } else {
+                    reason = `Không tìm thấy Mã SV "${rawMaSV}" trong lớp ${classCode}`;
+                }
+
+                errorRecords.push({ row: excelRowNum, student_id: rawMaSV, full_name: rawFullName, reason });
+                previewHtmlRows.push(`
+                    <tr class="table-danger">
+                        <td class="text-center fw-bold">${excelRowNum}</td>
+                        <td class="font-monospace fw-bold">${rawMaSV || '(Trống)'}</td>
+                        <td>${rawFullName || '(Trống)'}</td>
+                        <td class="text-center">${rawScoreCell !== "" && rawScoreCell !== null ? rawScoreCell : '-'}</td>
+                        <td class="text-danger fw-bold"><i class="bi bi-x-circle-fill me-1"></i> ${reason}</td>
+                    </tr>
+                `);
+                continue;
+            }
+
+            // Kiểm tra điều kiện 3: Đúng Họ và Tên sinh viên
+            const fileNormName = window._normalize_vn_name(rawFullName);
+            const dbNormName = window._normalize_vn_name(matchedUser.full_name);
+
+            if (!fileNormName || fileNormName !== dbNormName) {
+                let reason = `Sai Họ tên! File: "${rawFullName}" ≠ Hệ thống: "${matchedUser.full_name}"`;
+                errorRecords.push({ row: excelRowNum, student_id: rawMaSV, full_name: rawFullName, reason });
+                previewHtmlRows.push(`
+                    <tr class="table-danger">
+                        <td class="text-center fw-bold">${excelRowNum}</td>
+                        <td class="font-monospace fw-bold">${rawMaSV}</td>
+                        <td>${rawFullName}</td>
+                        <td class="text-center">${rawScoreCell !== "" && rawScoreCell !== null ? rawScoreCell : '-'}</td>
+                        <td class="text-danger fw-bold"><i class="bi bi-exclamation-triangle-fill me-1"></i> ${reason}</td>
+                    </tr>
+                `);
+                continue;
+            }
+
+            // Kiểm tra giá trị ô điểm (nếu để trống thì bỏ qua không ghi đè)
+            let scoreStr = String(rawScoreCell ?? "").trim().replace(',', '.');
+            if (scoreStr === "" || scoreStr.toLowerCase() === "nan" || scoreStr.toLowerCase() === "null") {
+                blankCount++;
+                previewHtmlRows.push(`
+                    <tr style="opacity: 0.65;">
+                        <td class="text-center">${excelRowNum}</td>
+                        <td class="font-monospace">${matchedUser.student_id}</td>
+                        <td>${matchedUser.full_name}</td>
+                        <td class="text-center text-warning">-</td>
+                        <td class="text-warning"><i class="bi bi-dash-circle me-1"></i> Trống điểm (Bỏ qua, không nhập)</td>
+                    </tr>
+                `);
+                continue;
+            }
+
+            let numScore = parseFloat(scoreStr);
+            if (isNaN(numScore) || numScore < -1 || numScore > 10) {
+                let reason = `Điểm không hợp lệ ("${rawScoreCell}")`;
+                errorRecords.push({ row: excelRowNum, student_id: rawMaSV, full_name: rawFullName, reason });
+                previewHtmlRows.push(`
+                    <tr class="table-danger">
+                        <td class="text-center fw-bold">${excelRowNum}</td>
+                        <td class="font-monospace fw-bold">${rawMaSV}</td>
+                        <td>${rawFullName}</td>
+                        <td class="text-center fw-bold">${rawScoreCell}</td>
+                        <td class="text-danger fw-bold"><i class="bi bi-x-circle-fill me-1"></i> ${reason}</td>
+                    </tr>
+                `);
+                continue;
+            }
+
+            // ✅ HỢP LỆ HOÀN TOÀN
+            validRecords.push({
+                student_id: String(matchedUser.student_id).trim().toLowerCase(),
+                display_id: matchedUser.student_id,
+                full_name: matchedUser.full_name,
+                score: numScore
+            });
+
+            previewHtmlRows.push(`
+                <tr>
+                    <td class="text-center">${excelRowNum}</td>
+                    <td class="font-monospace text-info fw-bold">${matchedUser.student_id}</td>
+                    <td class="text-white">${matchedUser.full_name}</td>
+                    <td class="text-center fw-bold text-success">${numScore}</td>
+                    <td class="text-success"><i class="bi bi-check-circle-fill me-1"></i> Khớp Mã SV, Họ tên & Lớp ${classCode}</td>
+                </tr>
+            `);
+        }
+
+        window._import_scores_preview_state = {
+            classCode,
+            validRecords,
+            errorRecords,
+            blankCount,
+            layoutLabel: isSplitNameLayout ? "5 cột (Họ & Tên tách riêng)" : "4 cột (Họ Tên gộp)"
+        };
+
+        document.getElementById('imp_stat_valid').textContent = validRecords.length;
+        document.getElementById('imp_stat_blank').textContent = blankCount;
+        document.getElementById('imp_stat_error').textContent = errorRecords.length;
+
+        if (errorRecords.length > 0) {
+            errBox.classList.remove('d-none');
+            errBox.innerHTML = `
+                <div class="fw-bold mb-1"><i class="bi bi-exclamation-octagon-fill me-1"></i> Phát hiện ${errorRecords.length} dòng sai thông tin (Mã SV, Họ tên hoặc Lớp) — hệ thống sẽ KHÔNG nhập điểm các dòng lỗi này:</div>
+                <ul class="mb-0 ps-3" style="font-size: 0.76rem;">
+                    ${errorRecords.slice(0, 8).map(e => `<li>Dòng ${e.row} (${e.student_id || 'Trống'} - ${e.full_name || 'Trống'}): ${e.reason}</li>`).join('')}
+                    ${errorRecords.length > 8 ? `<li>... và ${errorRecords.length - 8} dòng lỗi khác (xem chi tiết màu đỏ bên dưới).</li>` : ''}
+                </ul>
+            `;
+        } else {
+            errBox.classList.add('d-none');
+        }
+
+        tbody.innerHTML = previewHtmlRows.join('');
+        resultArea.classList.remove('d-none');
+
+        if (errorRecords.length > 0) {
+            window.show_toast(`⚠️ Có ${errorRecords.length} dòng sai Mã SV/Họ tên/Lớp! Vui lòng kiểm tra bảng đối chiếu.`, true);
+        } else {
+            window.show_toast(`✅ Đã đối chiếu xong: ${validRecords.length} SV khớp hợp lệ (${isSplitNameLayout ? 'định dạng 5 cột' : 'định dạng 4 cột'})!`, false);
+        }
+
+    } catch (err) {
+        console.error("Lỗi đọc file nhập điểm:", err);
+        window.show_toast("❌ Lỗi đọc file Excel: " + err.message, true);
+    }
+};
+
+// Lưu danh sách điểm hợp lệ lên bảng exam_results của Supabase
+window.confirm_import_class_scores = async function(classCode) {
+    const state = window._import_scores_preview_state;
+    if (!state) {
+        return window.show_toast("⚠️ Vui lòng chọn file Excel bảng điểm trước khi xác nhận!", true);
+    }
+    if (!state.validRecords || state.validRecords.length === 0) {
+        return window.show_toast("❌ Không có dòng điểm hợp lệ nào khớp với lớp " + classCode + " để nhập!", true);
+    }
+
+    const examCode = (document.getElementById('import_scores_exam_code')?.value || "").trim().toUpperCase();
+    if (!examCode) {
+        return window.show_toast("⚠️ Vui lòng nhập Mã bài thi / Cột điểm!", true);
+    }
+
+    const examDateStr = document.getElementById('import_scores_exam_date')?.value || new Date().toISOString().slice(0, 10);
+    const submittedIso = `${examDateStr}T08:00:00+07:00`;
+
+    const btn = document.getElementById('btn_confirm_import_scores');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span> ĐANG LƯU ĐIỂM...`;
+    }
+
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+
+        // Chuẩn bị payload ghi vào bảng exam_results
+        const payload = state.validRecords.map(rec => ({
+            exam_code: examCode,
+            student_id: rec.student_id,
+            score: rec.score,
+            is_submitted: true,
+            submitted_at: submittedIso,
+            client_status: `Nhập từ Excel (${classCode})`
+        }));
+
+        const { error } = await clientDb
+            .from('exam_results')
+            .upsert(payload, { onConflict: 'exam_code,student_id' });
+
+        if (error) throw error;
+
+        let modalEl = document.getElementById('import_class_scores_modal');
+        if (modalEl) modalEl.remove();
+
+        let skipMsg = state.errorRecords.length > 0
+            ? ` (Bỏ qua ${state.errorRecords.length} dòng sai tên/lớp)`
+            : "";
+        window.show_toast(`🎉 Đã nhập thành công điểm ${examCode} cho ${payload.length} sinh viên lớp ${classCode}${skipMsg}!`, false);
+
+    } catch (err) {
+        console.error("Lỗi lưu điểm Excel:", err);
+        window.show_toast("❌ Lỗi lưu điểm lên hệ thống: " + err.message, true);
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> XÁC NHẬN NHẬP ĐIỂM HỢP LỆ`;
+        }
     }
 };
 
@@ -7801,11 +8881,13 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
         }
 
         const { data: results, error: errResults } = await clientDb.from('exam_results')
-            .select('student_id, score, is_submitted, is_absent, is_locked, client_status, offense_count, away_time, progress')
+            .select('student_id, score, is_submitted, is_absent, is_locked, client_status, offense_count, away_time, progress, submitted_at')
             .eq('exam_code', examCode);
             
         if (errResults) throw errResults; 
-        window.current_troubleshoot_submitted = {}; window.current_troubleshoot_started = []; window.current_troubleshoot_punished = []; window.current_troubleshoot_sync = {}; 
+        window.current_troubleshoot_submitted = {}; window.current_troubleshoot_started = []; window.current_troubleshoot_punished = []; window.current_troubleshoot_sync = {};
+        window._ts_submit_seq_map = window._ts_submit_seq_map || {};
+        window._ts_submit_seq_counter = window._ts_submit_seq_counter || 0;
         
         if (results) {
             results.forEach(r => {
@@ -7813,15 +8895,23 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
                 if (r.is_absent || r.is_locked) window.current_troubleshoot_punished.push({ id: sId, type: r.is_absent ? 'ban' : 'lock' });
                 else {
                     window.current_troubleshoot_started.push(sId);
-                    if (r.is_submitted) window.current_troubleshoot_submitted[sId] = r.score;
+                    if (r.is_submitted) {
+                        window.current_troubleshoot_submitted[sId] = r.score;
+                        if (!window._ts_submit_seq_map[sId]) {
+                            window._ts_submit_seq_map[sId] = ++window._ts_submit_seq_counter;
+                        }
+                    } else {
+                        delete window._ts_submit_seq_map[sId];
+                    }
                 }
                 
-                // 🌟 NHẬN DỮ LIỆU: Đưa r.progress vào bộ nhớ (nếu trống thì mặc định = 0)
+                // 🌟 NHẬN DỮ LIỆU: Đưa r.progress và r.submitted_at vào bộ nhớ
                 window.current_troubleshoot_sync[sId] = { 
                     offenses: r.offense_count || 0, 
                     away: r.away_time || 0, 
                     client_status: r.client_status || 'OFFLINE',
-                    progress: r.progress || 0 
+                    progress: r.progress || 0,
+                    submitted_at: r.submitted_at || null
                 };
             });
         }
@@ -7917,7 +9007,21 @@ window.render_troubleshoot_list = function(searchQuery) {
         }
     });
 
-    filteredUsers.sort((a, b) => a.stt - b.stt);
+    if (filterType === 'submitted') {
+        filteredUsers.sort((a, b) => {
+            let tA = a.sync && a.sync.submitted_at ? new Date(a.sync.submitted_at).getTime() : 0;
+            let tB = b.sync && b.sync.submitted_at ? new Date(b.sync.submitted_at).getTime() : 0;
+            if (tA !== tB) return tB - tA; // Nộp sau hiển thị ở trên cùng, nộp trước ở dưới
+
+            let seqA = (window._ts_submit_seq_map && window._ts_submit_seq_map[a.id]) || 0;
+            let seqB = (window._ts_submit_seq_map && window._ts_submit_seq_map[b.id]) || 0;
+            if (seqA !== seqB) return seqB - seqA;
+
+            return a.stt - b.stt;
+        });
+    } else {
+        filteredUsers.sort((a, b) => a.stt - b.stt);
+    }
     let html = '';
     let displayIndex = 1;
 
@@ -7975,12 +9079,16 @@ window.render_troubleshoot_list = function(searchQuery) {
         } else if (u.isActuallySub) {
             let rawStatus = String((u.sync && u.sync.client_status) || u.client_status || '');
             let isForcedSub = rawStatus.includes('Đã thu bài') || rawStatus.includes('THU BÀI');
+            let subTimeStr = (u.sync && u.sync.submitted_at)
+                ? new Date(u.sync.submitted_at).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                : '';
+            let subTimeTag = subTimeStr ? ` <span class="opacity-75 fw-normal" style="font-size: 0.68rem;">(${subTimeStr})</span>` : '';
 
             if (isForcedSub) {
-                statusBadge = `<span class="badge bg-warning text-dark ms-1 shadow-sm px-2" style="font-size: 0.75rem; border: 1px solid #d97706;">⏰ Đã thu bài: <b class="text-danger" style="font-size: 0.85rem;">${u.score}</b> đ</span>`;
+                statusBadge = `<span class="badge bg-warning text-dark ms-1 shadow-sm px-2" style="font-size: 0.75rem; border: 1px solid #d97706;">⏰ Đã thu bài: <b class="text-danger" style="font-size: 0.85rem;">${u.score}</b> đ${subTimeTag}</span>`;
                 borderClass = 'border-warning';
             } else {
-                statusBadge = `<span class="badge bg-success text-white ms-1 shadow-sm px-2" style="font-size: 0.75rem; border: 1px solid #15803d;">✅ Đã nộp: <b class="text-warning" style="font-size: 0.85rem;">${u.score}</b> đ</span>`;
+                statusBadge = `<span class="badge bg-success text-white ms-1 shadow-sm px-2" style="font-size: 0.75rem; border: 1px solid #15803d;">✅ Đã nộp: <b class="text-warning" style="font-size: 0.85rem;">${u.score}</b> đ${subTimeTag}</span>`;
                 borderClass = 'border-success';
             }
             actionHtml = `
@@ -8928,8 +10036,23 @@ window.render_exam_management = async function() {
     try {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
         
-        const { data: exams, error } = await clientDb.from('online_exams').select('*').order('created_at', { ascending: false });
+        const [{ data: exams, error }, { data: allUsers }] = await Promise.all([
+            clientDb.from('online_exams').select('*').order('created_at', { ascending: false }),
+            clientDb.from('users').select('student_id, full_name, class_code')
+        ]);
         if (error) throw error;
+
+        // Tạo bảng tra cứu nhanh Mã SV -> Họ tên & Lớp gốc
+        const userByIdMap = {};
+        (allUsers || []).forEach(u => {
+            if (u.student_id) {
+                userByIdMap[String(u.student_id).trim().toLowerCase()] = {
+                    student_id: String(u.student_id).trim(),
+                    full_name: String(u.full_name || '').trim(),
+                    class_code: String(u.class_code || '').trim()
+                };
+            }
+        });
 
         // 🌟 Lấy thông tin Quà và Rank Mini
         let invKey = 'mcq_inventory_' + (window.current_student_id || 'guest');
@@ -9005,7 +10128,7 @@ window.render_exam_management = async function() {
                 <div class="w-100 p-2 mt-2 d-flex flex-column flex-sm-row gap-2 justify-content-between align-items-center" style="background: transparent;">
                     <div class="position-relative w-100 flex-grow-1">
                         <i class="bi bi-search position-absolute top-50 translate-middle-y text-white-50" style="left: 12px; font-size: 0.9rem;"></i>
-                        <input type="text" id="exam_search_bar" class="form-control exam-search-bar w-100 shadow-sm" placeholder="Tìm tên phòng thi, mã phòng..." oninput="window.filter_exam_list(this.value)" autocomplete="off">
+                        <input type="text" id="exam_search_bar" class="form-control exam-search-bar w-100 shadow-sm" placeholder="Tìm tên phòng, mã đề, lớp, tên/mã SV thi bổ sung, thời lượng, hiệu lực..." oninput="window.filter_exam_list(this.value)" autocomplete="off">
                     </div>
                     <div class="d-flex gap-2 w-100 w-sm-auto flex-shrink-0">
                         <button class="btn btn-info fw-bold shadow-sm text-dark flex-grow-1 flex-sm-grow-0 d-flex justify-content-center align-items-center" style="border-radius: 12px; height: 48px; padding: 0 20px;" onclick="window.open_exam_modal()">
@@ -9032,7 +10155,78 @@ window.render_exam_management = async function() {
                 
                 let openStr = formatDate(ex.auto_open) || "Tự do";
                 let closeStr = formatDate(ex.auto_close) || "Không giới hạn";
-                let searchStr = `${ex.exam_name.toLowerCase()} ${ex.exam_code.toLowerCase()} ${String(subjectDisplayName || '').toLowerCase()}`;
+
+                // Tách danh sách đối tượng: phân biệt mã lớp và sinh viên thi bổ sung
+                let allowedTokens = (ex.allowed_users || "")
+                    .split(',')
+                    .map(s => s.trim())
+                    .filter(Boolean);
+
+                let classTokens = [];
+                let extraStudents = [];
+
+                allowedTokens.forEach(tok => {
+                    let matchedStu = userByIdMap[tok.toLowerCase()];
+                    if (matchedStu) {
+                        extraStudents.push(matchedStu);
+                    } else {
+                        classTokens.push(tok.toUpperCase());
+                    }
+                });
+
+                let extraStudentNamesText = extraStudents
+                    .map(s => `${s.full_name} (${s.student_id}${s.class_code ? ' - ' + s.class_code : ''})`)
+                    .join(', ');
+
+                let extraSearchTokens = extraStudents
+                    .map(s => `${s.full_name} ${s.student_id} ${s.class_code}`)
+                    .join(' ');
+
+                let targetDisplayHtml = '';
+                let targetTitleText = '';
+
+                if (allowedTokens.length === 0) {
+                    targetDisplayHtml = `<i class="bi bi-people-fill text-info me-1"></i> Tất cả`;
+                    targetTitleText = 'Tất cả';
+                } else {
+                    let mainPart = classTokens.length > 0
+                        ? `<div><i class="bi bi-people-fill text-info me-1"></i> ${classTokens.join(', ')}</div>`
+                        : '';
+                    let extraLinesHtml = extraStudents.map(s =>
+                        `<div class="text-warning fw-normal" style="font-size: 0.7rem; line-height: 1.35; margin-top: 2px;">+ <span class="font-monospace">${s.student_id}</span> - ${s.full_name}</div>`
+                    ).join('');
+
+                    targetDisplayHtml = `${mainPart}${extraLinesHtml}`;
+                    targetTitleText = [
+                        classTokens.length > 0 ? `Lớp: ${classTokens.join(', ')}` : '',
+                        extraStudentNamesText ? `SV bổ sung: ${extraStudentNamesText}` : ''
+                    ].filter(Boolean).join(' | ');
+                }
+
+                let durationSearchStr = ex.time_limit ? `${ex.time_limit} phút ${ex.time_limit}p` : "không giới hạn";
+                let statusSearchStr = isMo ? "đang mở mở" : "đã khóa khóa đóng";
+                let passSearchStr = ex.password ? `mật khẩu ${ex.password}` : "tắt không mật khẩu";
+
+                let rawSearchText = [
+                    ex.exam_name,
+                    ex.exam_code,
+                    subjectDisplayName,
+                    ex.allowed_users || "tất cả",
+                    extraSearchTokens,
+                    openStr,
+                    closeStr,
+                    durationSearchStr,
+                    statusSearchStr,
+                    passSearchStr
+                ].filter(Boolean).join(" ").toLowerCase();
+
+                // Tạo thêm bản không dấu để gõ có dấu hay không dấu đều tìm ra
+                let noAccentSearchText = rawSearchText
+                    .normalize("NFD")
+                    .replace(/[\u0300-\u036f]/g, "")
+                    .replace(/đ/g, "d");
+
+                let searchStr = `${rawSearchText} ${noAccentSearchText}`.replace(/"/g, "&quot;");
 
                 html += `
                 <div class="col-12 col-lg-6 exam-col-mobile exam-card-wrapper animate__animated animate__fadeInUp" style="animation-delay: ${idx * 0.05}s;" data-search="${searchStr}">
@@ -9070,7 +10264,7 @@ window.render_exam_management = async function() {
                                 </div>
                                 <div class="info-item">
                                     <div class="info-label text-white-50">ĐỐI TƯỢNG</div>
-                                    <div class="info-value text-truncate" title="${ex.allowed_users || 'Tất cả'}"><i class="bi bi-people-fill text-info me-1"></i> ${ex.allowed_users ? ex.allowed_users.toUpperCase() : 'Tất cả'}</div>
+                                    <div class="info-value" title="${targetTitleText.replace(/"/g, '&quot;')}">${targetDisplayHtml}</div>
                                 </div>
                                 <div class="info-item">
                                     <div class="info-label text-white-50">HIỆU LỰC</div>
@@ -9125,12 +10319,26 @@ window.render_exam_management = async function() {
         html += `</div>`; // Đóng row
         container.innerHTML = html;
 
-        // Bổ sung hàm tìm kiếm phòng thi trực tiếp
+        // Bổ sung hàm tìm kiếm phòng thi trực tiếp (hỗ trợ tìm nhiều điều kiện & có/không dấu)
         window.filter_exam_list = function(val) {
-            let term = val.toLowerCase();
+            let normVal = String(val || "")
+                .toLowerCase()
+                .normalize("NFD")
+                .replace(/[\u0300-\u036f]/g, "")
+                .replace(/đ/g, "d")
+                .trim();
+
+            let tokens = normVal ? normVal.split(/\s+/) : [];
             let cards = document.querySelectorAll('.exam-card-wrapper');
+
             cards.forEach(c => {
-                if(c.getAttribute('data-search').includes(term)) c.classList.remove('d-none');
+                if (tokens.length === 0) {
+                    c.classList.remove('d-none');
+                    return;
+                }
+                let haystack = (c.getAttribute('data-search') || c.innerText || "").toLowerCase();
+                let isMatch = tokens.every(t => haystack.includes(t));
+                if (isMatch) c.classList.remove('d-none');
                 else c.classList.add('d-none');
             });
         };
