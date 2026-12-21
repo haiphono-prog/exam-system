@@ -1138,6 +1138,10 @@ window.save_question_form_data = function(idx) {
 };
 
 window.delete_question_direct = function(idx) {
+    if (typeof window.check_subj_perm === 'function' && !window.check_subj_perm(window.current_subject, 'delete')) {
+        window.show_toast("⛔ Tài khoản của bạn chưa được cấp quyền Xóa câu hỏi trong học phần này!", true);
+        return;
+    }
     let q = window.questions[idx];
     let qText = (q.q || "câu hỏi này").replace(/<[^>]*>?/gm, '').substring(0, 60) + "...";
     
@@ -1169,6 +1173,66 @@ window.delete_question_direct = function(idx) {
         } catch (err) {
             if (rowEl) rowEl.style.opacity = '1';
             window.show_toast("❌ Lỗi xóa câu hỏi: " + err.message, true);
+        }
+    });
+};
+
+window.delete_entire_lesson = function() {
+    let subKey = window.current_subject;
+    let lessonId = window.selected_lessons_text;
+    if (!subKey || !lessonId) return;
+
+    // 1. Kiểm tra quyền: Chỉ Admin hoặc Giảng viên được phân quyền phụ trách môn học này
+    let hasPerm = (typeof window.check_subj_perm === 'function')
+        ? window.check_subj_perm(subKey, 'edit')
+        : (String(window.current_user_role || '').toLowerCase() === 'admin' || String(window.current_user_role || '').toLowerCase() === 'all');
+
+    if (!hasPerm) {
+        window.show_alert("CẢNH BÁO PHÂN QUYỀN", "⛔ Chỉ <b>Admin</b> hoặc <b>Giảng viên được phân quyền phụ trách môn học này</b> mới có quyền xóa toàn bộ bài học!");
+        return;
+    }
+
+    let totalQ = (window.questions || []).length;
+    let lessonName = (window.questions.length > 0 && window.questions[0].lessonname)
+        ? ` - ${window.questions[0].lessonname}`
+        : (window.lessonNames?.[subKey]?.[lessonId] ? ` - ${window.lessonNames[subKey][lessonId]}` : "");
+
+    let warnHtml = `
+        <div class="text-danger fw-bold mb-2">⚠️ CẢNH BÁO XÓA DỮ LIỆU VĨNH VIỄN</div>
+        <div>Thầy/Cô có chắc chắn muốn xóa toàn bộ <b class="text-warning">Bài ${lessonId}${lessonName}</b> kèm theo <b class="text-danger">${totalQ} câu hỏi</b> bên trong không?</div>
+        <div class="small text-white-50 mt-2">Dữ liệu sau khi xóa trên hệ thống sẽ <b>không thể khôi phục</b>!</div>
+    `;
+
+    // 2. Hiện bảng cảnh báo xác nhận trước khi xóa
+    window.show_alert("CẢNH BÁO XÓA BÀI HỌC", warnHtml, async function(ans) {
+        if (!ans) return;
+
+        window.show_toast("⏳ Đang xóa bài học và toàn bộ câu hỏi...");
+        try {
+            let clientDb = window.db || window._supabase;
+            const { error } = await clientDb
+                .from('questions')
+                .delete()
+                .eq('subject_key', subKey)
+                .eq('lesson', String(lessonId));
+
+            if (error) throw error;
+
+            // Xóa khỏi bộ nhớ tạm trên trình duyệt
+            if (window.full_data && Array.isArray(window.full_data[subKey])) {
+                window.full_data[subKey] = window.full_data[subKey].filter(
+                    q => String(q.lesson).trim().toLowerCase() !== String(lessonId).trim().toLowerCase()
+                );
+            }
+            window.questions = [];
+
+            window.show_toast(`✅ Đã xóa vĩnh viễn Bài ${lessonId} và toàn bộ ${totalQ} câu hỏi!`);
+            if (typeof window.back_to_subject_select === 'function') {
+                window.back_to_subject_select();
+            }
+        } catch (err) {
+            console.error("Lỗi xóa bài học:", err);
+            window.show_toast("❌ Lỗi xóa bài học: " + err.message, true);
         }
     });
 };
@@ -1412,7 +1476,10 @@ window.render_admin_panel = function() {
                     Tổng: ${total} (TN:${countTN} | ĐS:${countTF} | ĐK:${countFill})
                 </div>
             </div>
-            <div style="width: 70px;"></div> 
+            ${(typeof window.check_subj_perm === 'function' ? window.check_subj_perm(window.current_subject, 'edit') : (window.current_user_role === 'admin' || window.current_user_role === 'all'))
+                ? `<button class="btn btn-sm btn-danger border-0 rounded-pill px-3 shadow-sm fw-bold" style="font-size:0.75rem;" onclick="window.delete_entire_lesson()"><i class="bi bi-trash3-fill me-1"></i> Xóa bài</button>`
+                : `<div style="width: 70px;"></div>`
+            }
         </div>
 
         <div class="row g-2 mb-3 mt-2">
@@ -2329,22 +2396,7 @@ window.execute_delete_lesson = function(subjKey, lessonNum) {
         }, index * 250); 
     });
 };
-// 🌟 HÀM KIỂM TRA QUYỀN CỦA TỪNG MÔN HỌC (VIEW / EDIT)
-window.check_subj_perm = function(subjKey, action = 'view') {
-    if (window.currentUserPerms[action].includes('all')) return true;
-    
-    let config = subjectConfig[subjKey] || {};
-    let grp = config.role ? String(config.role).trim().toLowerCase() : "all";
-    
-    // Kiểm tra đích danh môn học
-    if (window.currentUserPerms[action].includes(subjKey.toLowerCase())) return true;
-    // Kiểm tra xem có được cấp quyền theo cả NHÓM môn học không
-    if (window.currentUserPerms[action].includes(grp)) return true;
-    // Nếu môn đó là môn Public (nhóm 'all') thì ai cũng được XEM
-    if (action === 'view' && grp === 'all') return true; 
-
-    return false;
-};
+// (Hàm window.check_subj_perm đã được hợp nhất tại js_shared.js)
 // =========================================================================
 // 🔄 ĐỒNG BỘ LUỒNG TẢI NGẦM (CHỐNG TRÙNG LẶP BIẾN VỚI JS_SHARED)
 // =========================================================================

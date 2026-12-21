@@ -566,17 +566,24 @@ window.apply_login_success = function(data) {
         localStorage.setItem('mcq_inventory_' + window.current_student_id, serverInventory);
         localStorage.setItem('mcq_col_' + window.current_student_id, colStrToSave);
         
-        // Hàm đồng bộ quyền từ cả chuỗi legacy lẫn RBAC Studio (rbac_config + assigned_subjects)
+        // Hàm đồng bộ quyền hợp nhất từ RBAC Studio V3 (js_rbac_admin.js) và dữ liệu bảng users
         window.hydrate_current_user_perms = function(userRow) {
             let roleLow = String(userRow?.role || window.current_user_role || 'k12').trim().toLowerCase();
-            window.currentUserPerms = { view: [], edit: [], stats: [], system: [] };
+            window.current_user_role = roleLow;
+            window.currentUserPerms = { view: [], edit: [], delete: [], import: [], bloom: [], exam: [], stats: [], system: [] };
 
             if (roleLow === 'all' || roleLow === 'admin') {
-                window.currentUserPerms = { view: ['all'], edit: ['all'], stats: ['all'], system: ['all'] };
+                window.currentUserPerms = {
+                    view: ['all'], edit: ['all'], delete: ['all'], import: ['all'],
+                    bloom: ['all'], exam: ['all'], stats: ['all'], system: ['all']
+                };
+                if (typeof window.normalize_user_row_for_rbac === 'function') {
+                    window.current_rbac_profile = window.normalize_user_row_for_rbac(userRow || { role: 'admin' });
+                }
                 return;
             }
 
-            // A. Đọc chuỗi permissions legacy (hỗ trợ cả 'system_banks' lẫn 'banks,exams,subjects,stats')
+            // A. Đọc chuỗi permissions legacy (nếu có)
             let rawPerms = userRow?.permissions ? String(userRow.permissions).split(',').map(s => s.trim().toLowerCase()) : [];
             rawPerms.forEach(p => {
                 if (!p) return;
@@ -594,7 +601,7 @@ window.apply_login_success = function(data) {
                 }
                 else if (p.endsWith('_view')) window.currentUserPerms.view.push(p.replace('_view', ''));
                 else {
-                    if (roleLow === 'editor') {
+                    if (roleLow === 'editor' || roleLow === 'teacher') {
                         window.currentUserPerms.edit.push(p);
                         window.currentUserPerms.view.push(p);
                     } else {
@@ -603,7 +610,7 @@ window.apply_login_success = function(data) {
                 }
             });
 
-            // B. Đọc trực tiếp công tắc & học phần phân công từ RBAC Studio
+            // B. Đọc trực tiếp 32 công tắc quyền & danh sách học phần phân công từ RBAC Studio V3
             let rbacProf = (typeof window.normalize_user_row_for_rbac === 'function')
                 ? window.normalize_user_row_for_rbac(userRow || {})
                 : (userRow?.rbac_config || null);
@@ -611,45 +618,59 @@ window.apply_login_success = function(data) {
             if (rbacProf) {
                 window.current_rbac_profile = rbacProf;
                 let rp = rbacProf.permissions || {};
-                let hasKeyMatch = (patterns) => Object.keys(rp).some(k => rp[k] === true && patterns.some(pt => k.includes(pt)));
 
-                let canBankEdit = hasKeyMatch(['bank_edit', 'bank_add', 'bank_create', 'bank_import', 'bank_delete', 'exam_create']);
-                let canBankView = canBankEdit || hasKeyMatch(['bank_view', 'bank_']);
-                let canExamRoom = hasKeyMatch(['exam_', 'proctor_']);
-                let canSubjects = hasKeyMatch(['subject_manage', 'subjects_manage', 'sys_subject']);
-                let canUsers    = hasKeyMatch(['user_manage', 'users_manage', 'rbac_']);
-                let canAdmit    = hasKeyMatch(['admission']);
-                let canStats    = hasKeyMatch(['stat', 'report', 'log']);
+                let canBankEdit   = rp.bank_add_edit_questions === true;
+                let canBankDelete = rp.bank_delete_questions === true;
+                let canBankImport = rp.bank_import_export_tsv === true;
+                let canBankBloom  = rp.bank_config_bloom === true;
+                let canBankView   = rp.bank_view_questions === true || canBankEdit || canBankDelete || canBankImport;
+
+                let canExamRoom   = Boolean(
+                    rp.exam_create_and_config || rp.exam_toggle_open_close || rp.exam_monitor_live_radar ||
+                    rp.exam_force_submit_reset || rp.exam_export_word_pdf || rp.exam_quick_grade_paper
+                );
+                let canSubjects   = rp.sys_manage_subjects === true;
+                let canUsers      = rp.sys_manage_users_classes === true || rp.sys_manage_rbac === true;
+                let canAdmit      = rp.sys_manage_admissions === true;
+                let canStats      = rp.exam_export_score_excel === true;
+                let canLogs       = rp.sys_view_server_logs === true;
 
                 if (canBankView || canExamRoom) window.currentUserPerms.system.push('system_banks');
                 if (canSubjects) window.currentUserPerms.system.push('system_subjects');
-                if (canUsers) window.currentUserPerms.system.push('system_users');
-                if (canAdmit) window.currentUserPerms.system.push('system_admissions');
-                if (canStats) window.currentUserPerms.stats.push('all');
+                if (canUsers)    window.currentUserPerms.system.push('system_users');
+                if (canAdmit)    window.currentUserPerms.system.push('system_admissions');
+                if (canLogs)     window.currentUserPerms.system.push('system_logs');
 
                 let assigned = Array.isArray(rbacProf.assigned_subjects)
                     ? rbacProf.assigned_subjects.map(s => String(s).trim().toLowerCase()).filter(Boolean)
                     : [];
 
-                if (assigned.length > 0) {
-                    assigned.forEach(s => {
-                        window.currentUserPerms.view.push(s);
-                        if (canBankEdit) window.currentUserPerms.edit.push(s);
-                    });
-                } else {
-                    // Nếu chưa giới hạn học phần riêng nhưng có công tắc quyền ngân hàng -> áp dụng cho tất cả môn
-                    if (canBankView) window.currentUserPerms.view.push('all');
-                    if (canBankEdit) window.currentUserPerms.edit.push('all');
-                }
+                let isAllSubjScope = assigned.includes('all');
+                let targetScopes = isAllSubjScope ? ['all'] : assigned;
+
+                targetScopes.forEach(s => {
+                    if (canBankView)   window.currentUserPerms.view.push(s);
+                    if (canBankEdit)   window.currentUserPerms.edit.push(s);
+                    if (canBankDelete) window.currentUserPerms.delete.push(s);
+                    if (canBankImport) window.currentUserPerms.import.push(s);
+                    if (canBankBloom)  window.currentUserPerms.bloom.push(s);
+                    if (canExamRoom)   window.currentUserPerms.exam.push(s);
+                    if (canStats)      window.currentUserPerms.stats.push(s);
+                });
             }
 
-            // Khử trùng mảng quyền
-            ['view', 'edit', 'stats', 'system'].forEach(k => {
+            ['view', 'edit', 'delete', 'import', 'bloom', 'exam', 'stats', 'system'].forEach(k => {
                 window.currentUserPerms[k] = [...new Set(window.currentUserPerms[k])];
             });
         };
 
         window.hydrate_current_user_perms(data);
+
+        if (window.current_rbac_profile?.status === 'locked' || String(data.status || '').toLowerCase() === 'locked') {
+            alert("🔒 Tài khoản của bạn hiện đang tạm khóa! Vui lòng liên hệ Quản trị viên.");
+            window.logout_user();
+            return;
+        }
 
         document.getElementById('login_screen').style.setProperty('display', 'none', 'important');
         const main = document.getElementById('main_content');
@@ -659,70 +680,99 @@ window.apply_login_success = function(data) {
 
         let isStudentAcc = ['k12', 'medical'].includes(window.current_user_role);
 
-        if (isStudentAcc) {
-            window.try_render_menu();
-            if(typeof window.render_personal_timeline === 'function') window.render_personal_timeline();
-            if(typeof window.render_stats_card_above_timeline === 'function') window.render_stats_card_above_timeline();
-            if (typeof window.enable_realtime_exams_for_student === 'function') window.enable_realtime_exams_for_student();
-        } else {
-            // Với Cán bộ / Lãnh đạo: Đợi nạp xong rbac_config từ Supabase rồi mới vẽ Sảnh 1 lần duy nhất (chống chớp thẻ)
-            (async () => {
-                try {
-                    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-                    if (clientDb && window.current_student_id) {
-                        const { data: freshRow } = await clientDb
-                            .from('users')
-                            .select('student_id, full_name, role, class_code, nganh_hoc, status, permissions, assigned_subjects, rbac_config')
-                            .eq('student_id', window.current_student_id)
-                            .maybeSingle();
-                        if (freshRow) window.hydrate_current_user_perms(freshRow);
+        (async () => {
+            try {
+                const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+                if (clientDb && window.current_student_id) {
+                    const { data: freshRow } = await clientDb
+                        .from('users')
+                        .select('student_id, full_name, role, class_code, nganh_hoc, status, permissions, assigned_subjects, rbac_config')
+                        .eq('student_id', window.current_student_id)
+                        .maybeSingle();
+                    if (typeof window.sync_rbac_role_templates_from_cloud === 'function') {
+                await window.sync_rbac_role_templates_from_cloud();
+            }
+            if (freshRow) {
+                        window.hydrate_current_user_perms(freshRow);
+                        if (window.current_rbac_profile?.status === 'locked') {
+                            alert("🔒 Tài khoản của bạn hiện đang tạm khóa! Vui lòng liên hệ Quản trị viên.");
+                            window.logout_user();
+                            return;
+                        }
                     }
-                } catch (e) { console.warn('Không đồng bộ được RBAC khi đăng nhập:', e.message); }
+                }
+            } catch (e) { console.warn('Không đồng bộ được RBAC khi đăng nhập:', e.message); }
 
+            if (isStudentAcc) {
+                window.try_render_menu();
+                if(typeof window.render_personal_timeline === 'function') window.render_personal_timeline();
+                if(typeof window.render_stats_card_above_timeline === 'function') window.render_stats_card_above_timeline();
+                if (typeof window.enable_realtime_exams_for_student === 'function') window.enable_realtime_exams_for_student();
+            } else {
                 window.try_render_menu();
                 if (typeof window.enable_realtime_exams_for_student === 'function') window.enable_realtime_exams_for_student();
                 if (typeof window.sync_ktyh_login_ui === 'function') window.sync_ktyh_login_ui();
-            })();
-        }
+            }
+        })();
 };
 
 window.check_subj_perm = function(subjKey, action = 'view') {
-    if (window.current_user_role === 'all' || window.current_user_role === 'admin') return true;
-    let config = (subjKey && subjectConfig[subjKey]) ? subjectConfig[subjKey] : {};
-    let grp = config.role ? String(config.role).trim().toLowerCase() : "all";
-    
-    if (action === 'view') {
-        if (grp === 'all') return true; 
-        if (window.current_user_role === grp) return true; 
-    }
+    let roleLow = String(window.current_user_role || '').trim().toLowerCase();
+    if (roleLow === 'all' || roleLow === 'admin') return true;
+    if (window.current_rbac_profile?.status === 'locked') return false;
 
-    if (window.currentUserPerms && window.currentUserPerms[action]) {
-        if (window.currentUserPerms[action].includes('all')) return true;
-        // 🌟 Đã bọc an toàn: Kiểm tra subjKey tồn tại trước khi toLowerCase()
-        if (subjKey && window.currentUserPerms[action].includes(subjKey.toLowerCase())) return true;
-        if (window.currentUserPerms[action].includes(grp)) return true;
+    let cleanSubj = subjKey ? String(subjKey).trim().toLowerCase() : '';
+    let config = (cleanSubj && typeof subjectConfig !== 'undefined' && subjectConfig[cleanSubj]) ? subjectConfig[cleanSubj] : {};
+    let grp = config.role ? String(config.role).trim().toLowerCase() : "";
+
+    let rbacProf = window.current_rbac_profile;
+    let isStaffRole = !['k12', 'medical'].includes(roleLow);
+    let assignedNorm = Array.isArray(rbacProf?.assigned_subjects)
+        ? rbacProf.assigned_subjects.map(s => String(s).trim().toLowerCase()).filter(Boolean)
+        : [];
+
+    // Với Cán bộ/Giảng viên: mặc định 0 môn; chỉ được quyền khi tích 'ALL' hoặc tích đúng mã môn đó
+    if (isStaffRole) {
+        if (!assignedNorm.includes('all')) {
+            if (!cleanSubj || !assignedNorm.includes(cleanSubj)) {
+                return false;
+            }
+        }
+        if (action === 'view' && rbacProf?.permissions && rbacProf.permissions.bank_view_questions === false) {
+            return false;
+        }
+    }
+    // Với Sinh viên (k12 / medical): KHÔNG tự động mở theo grp ('all', 'k12', 'medical').
+    // Chỉ hiển thị môn khi được cấp đích danh <mã_môn>_view.
+
+    if (window.currentUserPerms && Array.isArray(window.currentUserPerms[action])) {
+        let list = window.currentUserPerms[action]
+            .map(item => String(item || '').trim().toLowerCase())
+            .filter(Boolean);
+        if (cleanSubj && list.includes(cleanSubj)) return true;
+        if (isStaffRole) {
+            if (list.includes('all')) return true;
+            if (grp && list.includes(grp)) return true;
+        }
     }
     return false;
 };
 
-// 🌟 HÀM KIỂM TRA QUYỀN THỐNG KÊ (CHUẨN CHÍNH XÁC CHO USER THƯỜNG)
+// 🌟 HÀM KIỂM TRA QUYỀN THỐNG KÊ (HỖ TRỢ LỌC ĐÚNG THEO MÔN ĐƯỢC PHÂN CÔNG)
 window.check_stats_perm = function(subjKey) {
     if (!window.current_user_role) return false;
-    let role = String(window.current_user_role).toLowerCase();
-    
+    let role = String(window.current_user_role).trim().toLowerCase();
     if (role === 'all' || role === 'admin') return true;
-    
-    if (window.currentUserPerms && window.currentUserPerms.stats && window.currentUserPerms.stats.length > 0) {
+    if (window.current_rbac_profile?.status === 'locked') return false;
+
+    if (window.currentUserPerms && Array.isArray(window.currentUserPerms.stats) && window.currentUserPerms.stats.length > 0) {
         let statsList = window.currentUserPerms.stats;
-        
         if (statsList.includes('all') || statsList.includes('stats_view') || statsList.includes('stats_all') || statsList.includes('stats')) {
             return true;
         }
-        
-        if (subjKey && statsList.includes(String(subjKey).toLowerCase())) {
+        if (subjKey && statsList.includes(String(subjKey).trim().toLowerCase())) {
             return true;
         }
-        
         if (!subjKey && statsList.length > 0) {
             return true;
         }
@@ -1293,11 +1343,12 @@ window.render_admin_hub = function() {
     let rp = (window.current_rbac_profile && window.current_rbac_profile.permissions) || {};
     let hasRbac = (patterns) => Object.keys(rp).some(k => rp[k] === true && patterns.some(pt => k.includes(pt)));
 
-    let canManageBanks      = isSuper || sys.includes('system_banks') || edt.length > 0 || hasRbac(['bank_view', 'bank_edit', 'bank_add', 'bank_import']);
-    let canManageExams      = isSuper || sys.includes('system_banks') || hasRbac(['exam_', 'proctor_']);
-    let canManageSubjects   = isSuper || sys.includes('system_subjects') || hasRbac(['subject_manage', 'subjects_manage']);
-    let canManageUsers      = isSuper || sys.includes('system_users') || hasRbac(['user_manage', 'users_manage', 'rbac_']);
-    let canManageAdmissions = isSuper || sys.includes('system_admissions') || hasRbac(['admission']);
+    let canManageBanks      = isSuper || sys.includes('system_banks') || edt.length > 0 || hasRbac(['bank_view_questions', 'bank_add_edit_questions', 'bank_import_export_tsv', 'bank_delete_questions', 'bank_config_bloom']);
+    let canManageExams      = isSuper || hasRbac(['exam_create_and_config', 'exam_toggle_open_close', 'exam_monitor_live_radar', 'exam_force_submit_reset', 'exam_export_word_pdf', 'exam_quick_grade_paper']);
+    let canManageSubjects   = isSuper || sys.includes('system_subjects') || rp.sys_manage_subjects === true;
+    let canManageUsers      = isSuper || sys.includes('system_users') || rp.sys_manage_users_classes === true;
+    let canManageRbac       = isSuper || rp.sys_manage_rbac === true;
+    let canManageAdmissions = isSuper || sys.includes('system_admissions') || rp.sys_manage_admissions === true;
     let canAccessKtyh       = isSuper || (rp.ktyh_portal_access === true)
         || (typeof rp.ktyh_portal_access !== 'boolean' && ['ktyh_dean', 'ktyh_head', 'ktyh_academic', 'ktyh_specialist', 'teacher', 'timekeeper'].includes(roleLow));
 
@@ -1392,7 +1443,7 @@ window.render_admin_hub = function() {
         return cardHtml;
     };
 
-    let subjectCount = Object.keys(subjectConfig).length;
+    let subjectCount = Object.keys(subjectConfig).filter(k => window.check_subj_perm(k, 'view')).length;
 
     if (canManageBanks) html += renderAdminCard(
         'QUẢN LÝ TRẮC NGHIỆM', 
@@ -1408,11 +1459,12 @@ window.render_admin_hub = function() {
         'bi-laptop', '#f59e0b', 'window.render_exam_management()'
     );
 
-    if (canAccessKtyh && typeof window.open_ktyh_faculty_portal === 'function') html += renderAdminCard(
+    if (canAccessKtyh) html += renderAdminCard(
         'KHOA KỸ THUẬT Y HỌC', 
         'Chấm công C01-HD, theo dõi hồ sơ nhân sự, Dashboard Khoa/Bộ môn & phân công.', 
         `<i class="bi bi-hospital-fill"></i> Hành chính & Chấm công`, 
-        'bi-hospital-fill', '#10b981', 'window.open_ktyh_faculty_portal()'
+        'bi-hospital-fill', '#10b981',
+        'typeof window.open_ktyh_faculty_portal === "function" ? window.open_ktyh_faculty_portal() : window.show_toast("❌ File KTYH chưa tải xong hoặc bị lỗi code (mở F12 xem lỗi đỏ)!", true)'
     );
     
     if (canManageSubjects) html += renderAdminCard(
@@ -1430,7 +1482,7 @@ window.render_admin_hub = function() {
     );
 
     // ➕ THÊM MỚI THẺ TRUNG TÂM PHÂN QUYỀN CHI TIẾT (RBAC STUDIO)
-    if (canManageUsers) html += renderAdminCard(
+    if (canManageRbac) html += renderAdminCard(
         'PHÂN QUYỀN (RBAC)', 
         'Cấp quyền chi tiết cho từng Giảng viên, Cán bộ coi thi, Sinh viên & Phân công môn học.', 
         `<i class="bi bi-shield-lock-fill"></i> Ma trận Quyền & Học phần`, 
@@ -1449,7 +1501,7 @@ window.render_admin_hub = function() {
         ? Object.keys(rp).some(k => rp[k] === true && (k.includes('log') || k.includes('history')))
         : (typeof window.check_stats_perm === 'function' && window.check_stats_perm()));
     let canViewStats = isSuper || (hasRbacObj
-        ? Object.keys(rp).some(k => rp[k] === true && (k.includes('stat') || k.includes('chart') || k.includes('report')))
+        ? (rp.exam_export_score_excel === true)
         : (typeof window.check_stats_perm === 'function' && window.check_stats_perm()));
 
     if (canViewLogs) {
@@ -2944,9 +2996,13 @@ window.open_exam_modal = function() {
     let subjectOptions = '';
     if (window.subjectConfig) {
         Object.keys(window.subjectConfig).forEach(key => {
+            if (typeof window.check_subj_perm === 'function' && !window.check_subj_perm(key, 'exam')) return;
             let name = window.subjectConfig[key].name || window.subjectNames[key] || key;
             subjectOptions += `<option value="${key}">${name}</option>`;
         });
+    }
+    if (!subjectOptions) {
+        subjectOptions = `<option value="" disabled selected>-- Bạn chưa được phân công học phần nào --</option>`;
     }
 
     let html = `
@@ -3362,7 +3418,9 @@ window.render_admin_panel = function() {
                     Tổng: ${total} (TN:${countTN} | ĐS:${countTF} | ĐK:${countFill})
                 </div>
             </div>
-            <div style="width: 70px;"></div> 
+            <button class="btn btn-sm btn-danger border-0 rounded-pill px-3 shadow-sm fw-bold" style="font-size:0.75rem;" onclick="window.delete_entire_lesson()">
+                <i class="bi bi-trash3-fill me-1"></i> Xóa bài
+            </button>
         </div>
 
         <div class="row g-2 mb-3 mt-2">
@@ -3509,6 +3567,50 @@ window.render_admin_panel = function() {
     renderNextChunk();
 };
 
+window.delete_entire_lesson = async function() {
+    let subKey = window.current_subject;
+    let lessonId = window.selected_lessons_text;
+    if (!subKey || !lessonId) return;
+
+    let totalQ = (window.questions || []).length;
+    if (!confirm(`⚠️ CẢNH BÁO: Thầy có chắc chắn muốn XÓA VĨNH VIỄN "Bài ${lessonId}" cùng toàn bộ ${totalQ} câu hỏi bên trong không?\n\nHành động này không thể hoàn tác!`)) {
+        return;
+    }
+
+    try {
+        let clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        if (!clientDb) return alert("Lỗi: Không tìm thấy kết nối Supabase!");
+
+        if (typeof window.show_toast === 'function') window.show_toast("⏳ Đang xóa bài học và dữ liệu câu hỏi...");
+
+        const { error } = await clientDb
+            .from('questions')
+            .delete()
+            .eq('subject_key', subKey)
+            .eq('lesson', String(lessonId));
+
+        if (error) throw error;
+
+        if (window.full_data && Array.isArray(window.full_data[subKey])) {
+            window.full_data[subKey] = window.full_data[subKey].filter(
+                q => String(q.lesson).trim().toLowerCase() !== String(lessonId).trim().toLowerCase()
+            );
+        }
+        window.questions = [];
+
+        if (typeof window.show_toast === 'function') {
+            window.show_toast(`✅ Đã xóa thành công Bài ${lessonId} và toàn bộ ${totalQ} câu hỏi!`);
+        }
+
+        if (typeof window.back_to_subject_select === 'function') {
+            window.back_to_subject_select();
+        }
+    } catch (err) {
+        console.error("Lỗi xóa bài học:", err);
+        alert("❌ Không thể xóa bài học: " + err.message);
+    }
+};
+
 window.refresh_subject_data = async function(subjectKey, iconEl) {
     iconEl.classList.add("animate__animated", "animate__rotateIn", "animate__infinite");
     try {
@@ -3573,7 +3675,6 @@ window.render_subject_management = function() {
                     DANH MỤC MÔN
                 </h6>
                 <div class="d-flex align-items-center gap-2 flex-shrink-0">
-                    <button class="btn btn-sm btn-info fw-bold py-1 px-2 d-none d-sm-inline-block" style="border-radius: 6px;" onclick="window.open_subject_modal()">+ Tạo mới</button>
                     <span class="text-white-50 d-none d-sm-block fw-bold ms-2" style="font-size: 0.75rem;">${studentNameDisplay}</span>
                     
                     <!-- Ô Quà không nền, không viền -->
@@ -3585,8 +3686,8 @@ window.render_subject_management = function() {
                 </div>
             </div>
             
-            <!-- Nút Tạo Mới Trên Mobile (Tạo khoảng hở và bo góc) -->
-            <div class="d-block d-sm-none w-100 p-2" style="background: transparent;">
+            <!-- Nút Tạo Môn Mới (hiện đồng nhất trên cả di động & máy tính) -->
+            <div class="d-block w-100 p-2" style="background: transparent;">
                 <button class="btn btn-sm btn-info fw-bold w-100 shadow-sm" style="border-radius: 8px; padding: 10px 0;" onclick="window.open_subject_modal()">
                     <i class="bi bi-plus-lg me-1"></i> TẠO MÔN MỚI
                 </button>
@@ -3957,6 +4058,238 @@ window.upload_subject_cover = async function(input) {
 // 👥 PHẦN 8: QUẢN TRỊ THEO LỚP & NGƯỜI DÙNG (CLASS-BASED MANAGEMENT)
 // =========================================================================
 
+window.get_user_class_scope = function() {
+    const roleLow = String(window.current_user_role || '').trim().toLowerCase();
+    if (roleLow === 'all' || roleLow === 'admin') {
+        return { isAll: true, list: [] };
+    }
+
+    const profile = window.current_rbac_profile;
+    if (!profile) {
+        const sys = window.currentUserPerms?.system || [];
+        return { isAll: sys.includes('system_users'), list: [] };
+    }
+
+    let raw = profile.assigned_classes;
+    let arr = [];
+    if (Array.isArray(raw)) {
+        arr = raw;
+    } else if (typeof raw === 'string' && raw.trim()) {
+        try {
+            const parsed = JSON.parse(raw);
+            arr = Array.isArray(parsed) ? parsed : raw.split(',');
+        } catch (e) {
+            arr = raw.split(',');
+        }
+    }
+
+    const normalized = arr
+        .map(c => String(c || '').trim().toUpperCase())
+        .filter(Boolean);
+
+    if (normalized.includes('ALL')) {
+        return { isAll: true, list: [] };
+    }
+    return { isAll: false, list: normalized };
+};
+
+window.check_class_perm = function(classCode) {
+    const scope = window.get_user_class_scope();
+    if (scope.isAll) return true;
+    const target = String(classCode || '').trim().toUpperCase();
+    return Boolean(target) && scope.list.includes(target);
+};
+
+window._class_subjects_map = window._class_subjects_map || {};
+window._class_subjects_loaded = false;
+
+window.load_class_subjects_map = async function(force = false) {
+    if (window._class_subjects_loaded && !force) return window._class_subjects_map;
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        if (!clientDb) return window._class_subjects_map;
+        const { data, error } = await clientDb.from('classes').select('class_code, class_name, subjects');
+        if (!error && Array.isArray(data)) {
+            const map = {};
+            data.forEach(row => {
+                const k = String(row.class_code || '').trim().toUpperCase();
+                if (!k) return;
+                let raw = row.subjects;
+                if (typeof raw === 'string' && raw.trim()) {
+                    try { raw = JSON.parse(raw); } catch (e) { raw = []; }
+                }
+                map[k] = Array.isArray(raw) ? raw.map(s => String(s).trim()).filter(Boolean) : [];
+            });
+            window._class_subjects_map = map;
+            window._class_subjects_loaded = true;
+        }
+    } catch (e) {
+        console.warn('Lỗi tải môn học theo lớp:', e);
+    }
+    return window._class_subjects_map;
+};
+
+window.get_subjects_of_class = function(classCode) {
+    const k = String(classCode || '').trim().toUpperCase();
+    return Array.isArray(window._class_subjects_map[k]) ? window._class_subjects_map[k] : [];
+};
+
+window.open_class_subjects_modal = async function(classCode, className = '') {
+    await window.load_class_subjects_map(true);
+    const cleanCode = String(classCode || '').trim().toUpperCase();
+    const cfg = window.subjectConfig || {};
+    const allSubjects = Object.keys(cfg).map(key => ({
+        key,
+        name: (cfg[key] && cfg[key].name) ? cfg[key].name : key
+    }));
+    const currentSelected = new Set(window.get_subjects_of_class(cleanCode));
+
+    const modalId = 'class_subjects_config_modal';
+    document.getElementById(modalId)?.remove();
+
+    const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+    const renderCards = (keyword = '') => {
+        const kw = keyword.trim().toLowerCase();
+        const filtered = allSubjects.filter(s =>
+            !kw || s.name.toLowerCase().includes(kw) || s.key.toLowerCase().includes(kw)
+        );
+        if (filtered.length === 0) {
+            return `<div class="text-center text-white-50 py-4 small">Không tìm thấy môn học phù hợp.</div>`;
+        }
+        return filtered.map(s => {
+            const checked = currentSelected.has(s.key);
+            return `
+            <label class="d-flex align-items-center gap-3 p-2 px-3 rounded-3 mb-2 class-subj-pick-card"
+                   style="background:${checked ? 'rgba(56, 189, 248, 0.12)' : '#1a1d20'}; border:1px solid ${checked ? '#38bdf8' : '#2b3035'}; cursor:pointer; transition:0.15s;">
+                <input type="checkbox" class="form-check-input m-0 flex-shrink-0 class-subj-chk"
+                       value="${esc(s.key)}" ${checked ? 'checked' : ''} style="width:18px; height:18px;">
+                <div class="flex-grow-1 min-w-0">
+                    <div class="fw-bold text-white text-truncate" style="font-size:0.88rem;">${esc(s.name)}</div>
+                    <div class="text-white-50 font-monospace" style="font-size:0.72rem;">${esc(s.key)}</div>
+                </div>
+            </label>`;
+        }).join('');
+    };
+
+    const html = `
+    <div id="${modalId}" class="position-fixed top-0 start-0 w-100 h-100 d-flex flex-column animate__animated animate__fadeInUp"
+         style="background:#212529; z-index:999999; height:100dvh; overflow:hidden;">
+        <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark flex-shrink-0">
+            <button type="button" class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 border-0 bg-transparent"
+                    onclick="document.getElementById('${modalId}').remove()">
+                <i class="bi bi-chevron-left fs-4"></i><span class="ms-1">Thoát</span>
+            </button>
+            <h6 class="fw-bold text-white mb-0 text-center flex-grow-1 text-truncate text-uppercase" style="font-size:0.96rem;">
+                <i class="bi bi-journal-bookmark text-info me-1"></i> MÔN HỌC LỚP <span class="text-warning">${esc(cleanCode)}</span>
+                ${className ? `<span class="text-white-50 fw-normal text-none ms-1">(${esc(className)})</span>` : ''}
+            </h6>
+            <span id="cls_subj_count_pill" class="badge bg-info text-dark fw-bold">${currentSelected.size} môn</span>
+        </div>
+
+        <div class="p-2 p-md-3 border-bottom border-secondary bg-dark bg-opacity-50 flex-shrink-0">
+            <div class="mx-auto d-flex gap-2" style="max-width:640px;">
+                <input type="text" id="cls_subj_search_input" class="form-control form-control-sm text-white"
+                       style="background:#121416; border:1px solid #2b3035;" placeholder="Tìm tên môn hoặc mã môn...">
+                <button type="button" id="cls_subj_select_all_btn" class="btn btn-sm btn-outline-info text-nowrap">Chọn hết</button>
+                <button type="button" id="cls_subj_clear_all_btn" class="btn btn-sm btn-outline-secondary text-nowrap">Bỏ hết</button>
+            </div>
+        </div>
+
+        <div class="flex-grow-1 overflow-auto p-2 p-md-3" style="min-height:0;">
+            <div id="cls_subj_list_box" class="mx-auto" style="max-width:640px;">
+                ${renderCards()}
+            </div>
+        </div>
+
+        <div class="border-top border-secondary bg-dark flex-shrink-0 d-flex w-100 mt-auto">
+            <button type="button" class="btn fw-bold py-3 flex-grow-1 text-white-50 bg-transparent border-0 border-end border-secondary"
+                    style="border-radius:0;" onclick="document.getElementById('${modalId}').remove()">
+                HỦY BỎ
+            </button>
+            <button type="button" id="btn_save_class_subjects" class="btn fw-bold py-3 flex-grow-1 text-info bg-transparent border-0"
+                    style="border-radius:0;">
+                <i class="bi bi-check2-circle me-2"></i>LƯU MÔN CỦA LỚP
+            </button>
+        </div>
+    </div>`;
+
+    document.body.insertAdjacentHTML('beforeend', html);
+
+    const listBox = document.getElementById('cls_subj_list_box');
+    const searchEl = document.getElementById('cls_subj_search_input');
+    const countPill = document.getElementById('cls_subj_count_pill');
+
+    const bindCheckboxEvents = () => {
+        listBox.querySelectorAll('.class-subj-chk').forEach(chk => {
+            chk.onchange = () => {
+                if (chk.checked) currentSelected.add(chk.value);
+                else currentSelected.delete(chk.value);
+                const card = chk.closest('.class-subj-pick-card');
+                if (card) {
+                    card.style.borderColor = chk.checked ? '#38bdf8' : '#2b3035';
+                    card.style.background = chk.checked ? 'rgba(56, 189, 248, 0.12)' : '#1a1d20';
+                }
+                countPill.textContent = `${currentSelected.size} môn`;
+            };
+        });
+    };
+    bindCheckboxEvents();
+
+    searchEl.oninput = () => {
+        listBox.innerHTML = renderCards(searchEl.value);
+        bindCheckboxEvents();
+    };
+    document.getElementById('cls_subj_select_all_btn').onclick = () => {
+        allSubjects.forEach(s => currentSelected.add(s.key));
+        listBox.innerHTML = renderCards(searchEl.value);
+        bindCheckboxEvents();
+        countPill.textContent = `${currentSelected.size} môn`;
+    };
+    document.getElementById('cls_subj_clear_all_btn').onclick = () => {
+        currentSelected.clear();
+        listBox.innerHTML = renderCards(searchEl.value);
+        bindCheckboxEvents();
+        countPill.textContent = `0 môn`;
+    };
+
+    document.getElementById('btn_save_class_subjects').onclick = async function() {
+        const btn = this;
+        btn.disabled = true;
+        btn.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span>ĐANG LƯU...`;
+        try {
+            const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+            const savedList = Array.from(currentSelected);
+            const { error } = await clientDb
+                .from('classes')
+                .update({ subjects: savedList })
+                .eq('class_code', classCode);
+            if (error) throw error;
+
+            window._class_subjects_map[cleanCode] = savedList;
+
+            document.querySelectorAll(`[data-class-warn-badge="${CSS.escape(cleanCode)}"]`).forEach(badge => {
+                if (savedList.length === 0) {
+                    badge.className = 'badge-no-subj-warn ms-2';
+                    badge.removeAttribute('style');
+                    badge.innerHTML = '⚠️ Chưa gán môn';
+                } else {
+                    badge.className = 'badge bg-info bg-opacity-10 text-info border border-info border-opacity-25 rounded-pill ms-2';
+                    badge.style.fontSize = '0.7rem';
+                    badge.innerHTML = `${savedList.length} môn`;
+                }
+            });
+
+            document.getElementById(modalId)?.remove();
+            window.show_toast?.(`✅ Đã lưu ${savedList.length} môn học cho lớp ${cleanCode}!`);
+        } catch (err) {
+            btn.disabled = false;
+            btn.innerHTML = `<i class="bi bi-check2-circle me-2"></i>LƯU MÔN CỦA LỚP`;
+            window.show_toast?.(`❌ Lỗi lưu môn của lớp: ${err.message}`, true);
+        }
+    };
+};
+
 window.render_user_management = async function() {
     const container = document.getElementById('dash_subject_cards_container');
     container.innerHTML = `<div class="col-12 text-center p-5"><div class="spinner-border text-success"></div><div class="mt-2 text-white-50">Đang tải dữ liệu lớp học...</div></div>`;
@@ -3969,6 +4302,26 @@ window.render_user_management = async function() {
         ]);
         if (errC) throw errC;
         if (errU) throw errU;
+
+        // Đồng bộ danh sách môn của từng lớp vào bộ nhớ đệm
+        const freshMap = {};
+        (classes || []).forEach(c => {
+            const k = String(c.class_code || '').trim().toUpperCase();
+            if (!k) return;
+            let raw = c.subjects;
+            if (typeof raw === 'string' && raw.trim()) {
+                try { raw = JSON.parse(raw); } catch (e) { raw = []; }
+            }
+            freshMap[k] = Array.isArray(raw) ? raw.map(s => String(s).trim()).filter(Boolean) : [];
+        });
+        window._class_subjects_map = freshMap;
+        window._class_subjects_loaded = true;
+
+        // Lọc phạm vi lớp theo phân công RBAC
+        const classScope = window.get_user_class_scope();
+        const visibleClasses = classScope.isAll
+            ? (classes || [])
+            : (classes || []).filter(c => classScope.list.includes(String(c.class_code || '').trim().toUpperCase()));
 
         let invKey = 'mcq_inventory_' + (window.current_student_id || 'guest');
         let inventoryCount = parseInt(localStorage.getItem(invKey)) || 0;
@@ -3985,6 +4338,24 @@ window.render_user_management = async function() {
             
             .user-avatar-box { width: 45px; height: 45px; border-radius: 12px; background: #1a1d20; border: 1px solid #343a40; display: flex; align-items: center; justify-content: center; font-size: 1.4rem; flex-shrink: 0; box-shadow: inset 0 2px 5px rgba(0,0,0,0.3); color: #cbd5e1; }
             
+            /* Nút tròn viền trắng mỏng, ruột trong suốt & huy hiệu cảnh báo chưa gán môn */
+            .btn-class-subj-circle {
+                width: 30px; height: 30px; padding: 0 !important; border-radius: 50% !important;
+                background: transparent !important; border: 1px solid rgba(255, 255, 255, 0.45) !important;
+                color: #ffffff !important; display: inline-flex; align-items: center; justify-content: center;
+                transition: all 0.18s ease; flex-shrink: 0;
+            }
+            .btn-class-subj-circle:hover, .btn-class-subj-circle:focus {
+                border-color: #38bdf8 !important; color: #38bdf8 !important;
+                background: rgba(56, 189, 248, 0.1) !important; transform: scale(1.06);
+            }
+            .badge-no-subj-warn {
+                display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+                border-radius: 999px; font-size: 0.72rem; font-weight: 700;
+                background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.55);
+                color: #fbbf24; white-space: nowrap;
+            }
+
             /* BO TRÒN 12PX CHO KHUNG TÌM KIẾM */
             .user-search-bar { background: #1a1d20; border: 1px solid #2b3035; border-radius: 12px; color: #fff; padding: 10px 15px 10px 35px; font-size: 0.85rem; transition: 0.2s; }
             .user-search-bar:focus { border-color: #10b981; outline: none; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15); }
@@ -4005,6 +4376,7 @@ window.render_user_management = async function() {
                     </button>
                     <h6 class="text-white fw-bold mb-0 text-center flex-grow-1 text-truncate px-2 text-uppercase" style="font-size: 1.1rem; letter-spacing: 0.5px;">
                         QUẢN LÝ LỚP, NGƯỜI DÙNG
+                        ${!classScope.isAll ? `<span class="badge bg-success bg-opacity-25 text-success border border-success border-opacity-50 ms-2" style="font-size: 0.65rem; vertical-align: middle;">Phụ trách ${visibleClasses.length} lớp</span>` : ''}
                     </h6>
                     <div class="d-flex align-items-center gap-2 flex-shrink-0">
                         <span class="text-white-50 d-none d-sm-block fw-bold ms-2" style="font-size: 0.75rem;">${studentNameDisplay}</span>
@@ -4023,6 +4395,7 @@ window.render_user_management = async function() {
                         <i class="bi bi-search position-absolute top-50 translate-middle-y text-white-50" style="left: 12px; font-size: 0.9rem;"></i>
                         <input type="text" class="form-control user-search-bar w-100 shadow-sm" placeholder="Tìm tên, mã SV, lớp..." oninput="window.filter_user_management(this.value)" autocomplete="off">
                     </div>
+                    ${classScope.isAll ? `
                     <div class="d-flex gap-2 w-100 w-sm-auto flex-shrink-0">
                         <button class="btn fw-bold shadow-sm text-dark flex-grow-1 flex-sm-grow-0 d-flex justify-content-center align-items-center" style="background: #10b981; border-radius: 12px; padding: 10px 16px;" onclick="window.open_create_class_modal()">
                             <i class="bi bi-file-earmark-excel-fill me-1"></i> <span class="d-none d-sm-inline">EXCEL</span>
@@ -4030,7 +4403,7 @@ window.render_user_management = async function() {
                         <button class="btn btn-info fw-bold shadow-sm text-dark flex-grow-1 flex-sm-grow-0 d-flex justify-content-center align-items-center" style="border-radius: 12px; padding: 10px 16px;" onclick="window.open_data_manager('tab_user')">
                             <i class="bi bi-person-plus-fill me-1"></i> <span class="d-none d-sm-inline">TẠO MỚI</span>
                         </button>
-                    </div>
+                    </div>` : ''}
                 </div>
             </div>`;
 
@@ -4040,13 +4413,17 @@ window.render_user_management = async function() {
         let staffMembers = [];
 
         let classGroups = {};
-        classes.forEach(c => classGroups[c.class_code] = { info: c, users: [] });
+        visibleClasses.forEach(c => {
+            const key = String(c.class_code || '').trim().toUpperCase();
+            if (key) classGroups[key] = { info: c, users: [] };
+        });
 
-        users.forEach(u => {
+        (users || []).forEach(u => {
             let rLow = String(u.role || '').toLowerCase();
+            let uClsKey = String(u.class_code || '').trim().toUpperCase();
             if (rLow === 'admin' || rLow === 'all') admins.push(u);
-            else if (['ktyh_dean', 'ktyh_head', 'teacher', 'proctor', 'timekeeper'].includes(rLow)) staffMembers.push(u);
-            else if (u.class_code && classGroups[u.class_code]) classGroups[u.class_code].users.push(u);
+            else if (['ktyh_dean', 'ktyh_head', 'ktyh_academic', 'ktyh_specialist', 'teacher', 'proctor', 'timekeeper'].includes(rLow)) staffMembers.push(u);
+            else if (uClsKey && classGroups[uClsKey]) classGroups[uClsKey].users.push(u);
             else usersWithoutClass.push(u);
         });
 
@@ -4076,10 +4453,31 @@ window.render_user_management = async function() {
             </div>`;
         };
 
-        Object.keys(classGroups).forEach((classCode, gIndex) => {
-            let cls = classGroups[classCode];
+        const groupKeys = Object.keys(classGroups);
+        if (groupKeys.length === 0 && !classScope.isAll) {
+            html += `
+            <div class="col-12 px-0 my-4">
+                <div class="p-4 text-center rounded-4" style="background: #1a1d20; border: 1px dashed #343a40;">
+                    <i class="bi bi-folder-x text-warning fs-1 d-block mb-2"></i>
+                    <div class="fw-bold text-white mb-1">Chưa có lớp học nào trong phạm vi phụ trách</div>
+                    <div class="text-white-50 small">Vui lòng liên hệ Quản trị viên để được phân công lớp trong mục Phân quyền (RBAC).</div>
+                </div>
+            </div>`;
+        }
+
+        if (window.load_class_subjects_map) window.load_class_subjects_map(true);
+        groupKeys.forEach((groupKey, gIndex) => {
+            let cls = classGroups[groupKey];
+            let classCode = cls.info.class_code;
             let groupId = 'class_mng_group_' + gIndex;
             let currentName = cls.info.class_name || ''; 
+            let assignedSubjs = window.get_subjects_of_class(classCode);
+            if (assignedSubjs.length === 0 && groupKey) {
+                assignedSubjs = window.get_subjects_of_class(groupKey);
+            }
+            let warnBadgeHtml = assignedSubjs.length === 0
+                ? `<span class="badge-no-subj-warn ms-2" data-class-warn-badge="${groupKey}">⚠️ Chưa gán môn</span>`
+                : `<span class="badge bg-info bg-opacity-10 text-info border border-info border-opacity-25 rounded-pill ms-2" style="font-size: 0.7rem;" data-class-warn-badge="${groupKey}">${assignedSubjs.length} môn</span>`;
             
             html += `
             <div class="col-12 px-0 mb-3 class-group-wrapper">
@@ -4088,12 +4486,18 @@ window.render_user_management = async function() {
                     <div class="d-flex align-items-center">
                         <i class="bi bi-journal-bookmark-fill text-white-50 fs-4 me-3"></i>
                         <div>
-                            <h6 class="fw-bold text-white mb-0 text-uppercase" style="letter-spacing: 0.5px; font-size: 0.95rem;">LỚP ${classCode}</h6>
+                            <div class="d-flex align-items-center flex-wrap">
+                                <h6 class="fw-bold text-white mb-0 text-uppercase" style="letter-spacing: 0.5px; font-size: 0.95rem;">LỚP ${classCode}</h6>
+                                ${warnBadgeHtml}
+                            </div>
                             <div class="text-white-50" style="font-size:0.75rem;">${currentName} | <span class="text-info">${cls.users.length} tài khoản</span></div>
                         </div>
                     </div>
                     
                     <div class="d-flex align-items-center gap-1 gap-md-2 flex-wrap">
+                        <button type="button" class="btn btn-sm btn-class-subj-circle" onclick="event.stopPropagation(); window.open_class_subjects_modal('${classCode}', '${currentName.replace(/'/g, "\\'")}')" title="Cấu hình môn học của lớp ${classCode}">
+                            <i class="bi bi-journal-bookmark" style="font-size: 0.9rem;"></i>
+                        </button>
                         <button class="btn btn-sm border-0 text-warning fw-bold rounded-pill px-2 px-md-3" style="background: rgba(245, 158, 11, 0.15);" onclick="event.stopPropagation(); window.open_edit_class_modal('${classCode}', '${currentName.replace(/'/g, "\\'")}')" title="Sửa tên lớp">
                             <i class="bi bi-pencil-square"></i> <span class="d-none d-md-inline ms-1">ĐỔI TÊN</span>
                         </button>
@@ -4103,9 +4507,10 @@ window.render_user_management = async function() {
                         <button class="btn btn-sm border-0 text-success fw-bold rounded-pill px-2 px-md-3" style="background: rgba(16, 185, 129, 0.15);" onclick="event.stopPropagation(); window.export_class_scores_excel('${classCode}')" title="Xuất bảng điểm Excel">
                             <i class="bi bi-file-earmark-excel-fill"></i> <span class="d-none d-md-inline ms-1">XUẤT ĐIỂM</span>
                         </button>
+                        ${classScope.isAll ? `
                         <button class="btn btn-sm border-0 text-danger fw-bold rounded-pill px-2 px-md-3" style="background: rgba(239, 68, 68, 0.1);" onclick="event.stopPropagation(); window.remove_class('${classCode}')" title="Xóa lớp học này">
                             <i class="bi bi-trash3-fill"></i> <span class="d-none d-md-inline ms-1">XÓA LỚP</span>
-                        </button>
+                        </button>` : ''}
                     </div>
                 </div>
                 
@@ -4136,9 +4541,11 @@ window.render_user_management = async function() {
             </div>`;
         };
 
-        renderExtraGroup('QUẢN TRỊ VIÊN (ADMIN)', admins, 'bi-shield-lock-fill', 'danger', 'group_admins');
-        renderExtraGroup('ĐỘI NGŨ GIẢNG VIÊN / CÁN BỘ', staffMembers, 'bi-mortarboard-fill', 'info', 'group_staff_members');
-        renderExtraGroup('SINH VIÊN TỰ DO (CHƯA CÓ LỚP)', usersWithoutClass, 'bi-person-lines-fill', 'warning', 'group_free_users');
+        if (classScope.isAll) {
+            renderExtraGroup('QUẢN TRỊ VIÊN (ADMIN)', admins, 'bi-shield-lock-fill', 'danger', 'group_admins');
+            renderExtraGroup('ĐỘI NGŨ GIẢNG VIÊN / CÁN BỘ', staffMembers, 'bi-mortarboard-fill', 'info', 'group_staff_members');
+            renderExtraGroup('SINH VIÊN TỰ DO (CHƯA CÓ LỚP)', usersWithoutClass, 'bi-person-lines-fill', 'warning', 'group_free_users');
+        }
 
         html += `</div>`;
         container.innerHTML = html;
@@ -4518,53 +4925,314 @@ window.submit_edit_class_name = async function(classCode, btn) {
 };
 
 // =========================================================================
-// 🚀 XÓA LỚP HỌC (CÓ TÙY CHỌN XÓA SẠCH SINH VIÊN)
+// 🚀 XÓA LỚP HỌC (ĐỒNG BỘ USERS + CLASSES + RBAC_CONFIG, BẮT LỖI RLS)
 // =========================================================================
 window.remove_class = function(classCode) {
-    window.show_alert(
-        "CẢNH BÁO XÓA LỚP", 
-        `Bạn đang chuẩn bị xóa lớp <b class="text-danger">${classCode}</b>.<br><br>
-        <small class="text-info">Ở bước tiếp theo, hệ thống sẽ hỏi bạn muốn xóa luôn sinh viên hay giữ lại.</small>`, 
-        async function(ans) {
-            if (!ans) return; // Nếu chọn Hủy ở thông báo đầu thì dừng lại
-            
-            // 🎯 Bật thêm 1 hộp thoại hỏi dứt khoát việc xóa sinh viên
-            let deleteStudentsToo = confirm(
-                `⚠️ BẠN CÓ MUỐN XÓA LUÔN SINH VIÊN KHÔNG?\n\n` +
-                `👉 Bấm [OK]: Xóa lớp + XÓA SẠCH toàn bộ tài khoản sinh viên thuộc lớp này khỏi hệ thống.\n` +
-                `👉 Bấm [Cancel]: Chỉ xóa lớp, các sinh viên được giữ lại và chuyển xuống nhóm Tự do.`
-            );
+    const rawCode = String(classCode || '').trim();
+    const cleanUpper = rawCode.toUpperCase();
+    if (!cleanUpper) {
+        window.show_toast?.('⚠️ Mã lớp không hợp lệ!', true);
+        return Promise.resolve(false);
+    }
+    const codeCandidates = [...new Set([rawCode, cleanUpper, rawCode.toLowerCase()])];
+    const safeCode = typeof window._rbacEsc === 'function'
+        ? window._rbacEsc(cleanUpper)
+        : cleanUpper.replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
 
-            try {
+    return new Promise((resolve) => {
+        window.show_alert(
+            "CẢNH BÁO XÓA LỚP",
+            `Bạn đang chuẩn bị xóa lớp <b class="text-danger">${safeCode}</b>.<br><br>
+            <small class="text-info">Ở bước tiếp theo, hệ thống sẽ hỏi bạn muốn xóa luôn sinh viên hay giữ lại.</small>`,
+            async function(ans) {
+                if (!ans) return resolve(false);
+
+                const deleteStudentsToo = confirm(
+                    `⚠️ BẠN CÓ MUỐN XÓA LUÔN SINH VIÊN KHÔNG?\n\n` +
+                    `👉 Bấm [OK]: Xóa lớp + XÓA SẠCH toàn bộ tài khoản sinh viên thuộc lớp này khỏi hệ thống (tài khoản cán bộ/GV nếu có sẽ được bảo vệ và chỉ gỡ mã lớp).\n` +
+                    `👉 Bấm [Cancel]: Chỉ xóa lớp, các sinh viên được giữ lại và chuyển xuống nhóm Tự do.`
+                );
+
                 const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-                
-                // 1. NẾU CHỌN OK -> XÓA TOÀN BỘ SINH VIÊN CỦA LỚP NÀY TRƯỚC
-                if (deleteStudentsToo) {
-                    const { error: errUsers } = await clientDb.from('users').delete().eq('class_code', classCode);
-                    if (errUsers) throw errUsers;
+                if (!clientDb) {
+                    window.show_toast?.('❌ Chưa kết nối được cơ sở dữ liệu.', true);
+                    return resolve(false);
                 }
-                
-                // 2. SAU ĐÓ MỚI XÓA LỚP (Bảng classes)
-                const { error: errClass } = await clientDb.from('classes').delete().eq('class_code', classCode);
-                if (errClass) throw errClass;
-                
-                // Báo cáo kết quả theo đúng hành động
-                if (deleteStudentsToo) {
-                    window.show_toast(`✅ Đã xóa lớp ${classCode} VÀ TOÀN BỘ sinh viên trong lớp!`);
-                } else {
-                    window.show_toast(`✅ Đã xóa lớp ${classCode}. Tài khoản sinh viên đã được giữ lại.`);
+
+                let detachedBackup = []; // lưu để rollback nếu xóa bảng classes thất bại
+                try {
+                    // 0. Đọc toàn bộ user đang mang class_code của lớp này
+                    const { data: memberRows, error: errFetch } = await clientDb
+                        .from('users')
+                        .select('student_id, role, class_code')
+                        .in('class_code', codeCandidates);
+                    if (errFetch) throw errFetch;
+
+                    const isStudentRow = (u) => {
+                        if (typeof window.is_rbac_student_role === 'function') {
+                            const rk = typeof window.detect_accurate_user_role === 'function'
+                                ? window.detect_accurate_user_role(u)
+                                : String(u.role || '').trim().toLowerCase();
+                            return window.is_rbac_student_role(rk);
+                        }
+                        const r = String(u.role || '').trim().toLowerCase();
+                        return ['k12', 'medical', 'student', 'hoc_vien', 'sv', ''].includes(r);
+                    };
+
+                    const stuIds = (memberRows || []).filter(isStudentRow).map(u => u.student_id);
+                    const staffIds = (memberRows || []).filter(u => !isStudentRow(u)).map(u => u.student_id);
+
+                    // 1. Xử lý tài khoản thuộc lớp
+                    if (deleteStudentsToo) {
+                        for (let i = 0; i < stuIds.length; i += 100) {
+                            const chunk = stuIds.slice(i, i + 100);
+                            const { data: delUsers, error: errUsers } = await clientDb
+                                .from('users')
+                                .delete()
+                                .in('student_id', chunk)
+                                .select('student_id');
+                            if (errUsers) throw errUsers;
+                            if (!delUsers || delUsers.length < chunk.length) {
+                                throw new Error(`Chỉ xóa được ${delUsers?.length || 0}/${chunk.length} tài khoản SV (kiểm tra quyền RLS DELETE bảng users).`);
+                            }
+                        }
+                        // Nếu có cán bộ/GV lỡ mang class_code thì chỉ gỡ mã lớp, không xóa tài khoản
+                        if (staffIds.length > 0) {
+                            const { error: errStaff } = await clientDb
+                                .from('users')
+                                .update({ class_code: null })
+                                .in('student_id', staffIds);
+                            if (errStaff) throw errStaff;
+                        }
+                    } else {
+                        // Bấm Cancel: gỡ class_code về null để chuyển về nhóm Tự do
+                        detachedBackup = (memberRows || []).map(u => ({
+                            student_id: u.student_id,
+                            class_code: u.class_code
+                        }));
+                        const allIds = detachedBackup.map(u => u.student_id);
+                        for (let i = 0; i < allIds.length; i += 100) {
+                            const chunk = allIds.slice(i, i + 100);
+                            const { data: updUsers, error: errDetach } = await clientDb
+                                .from('users')
+                                .update({ class_code: null })
+                                .in('student_id', chunk)
+                                .select('student_id');
+                            if (errDetach) throw errDetach;
+                            if (!updUsers || updUsers.length < chunk.length) {
+                                throw new Error(`Chỉ gỡ mã lớp được cho ${updUsers?.length || 0}/${chunk.length} tài khoản (kiểm tra quyền RLS UPDATE bảng users).`);
+                            }
+                        }
+                    }
+
+                    // 2. Xóa lớp ở bảng classes (kèm .select() để bắt lỗi RLS chặn ngầm 0 dòng)
+                    const { data: deletedClasses, error: errClass } = await clientDb
+                        .from('classes')
+                        .delete()
+                        .in('class_code', codeCandidates)
+                        .select('class_code');
+                    if (errClass) throw errClass;
+
+                    if (!deletedClasses || deletedClasses.length === 0) {
+                        const { data: stillExists } = await clientDb
+                            .from('classes')
+                            .select('class_code')
+                            .in('class_code', codeCandidates)
+                            .maybeSingle();
+                        if (stillExists) {
+                            throw new Error(`Không xóa được lớp ${cleanUpper} khỏi bảng classes (kiểm tra RLS DELETE hoặc quyền tài khoản).`);
+                        }
+                    }
+                    detachedBackup = []; // xóa lớp thành công -> không cần rollback
+
+                    // 2b. Dọn bảng class_subjects (Bản 2)
+                    try {
+                        const { error: csErr } = await clientDb
+                            .from('class_subjects')
+                            .delete()
+                            .in('class_name', codeCandidates);
+                        if (csErr) console.warn('Không dọn được class_subjects:', csErr);
+                        if (window._class_subjects_map && typeof window._class_subjects_map === 'object') {
+                            Object.keys(window._class_subjects_map).forEach(k => {
+                                if (String(k || '').trim().toUpperCase() === cleanUpper) {
+                                    delete window._class_subjects_map[k];
+                                }
+                            });
+                        }
+                    } catch (csErr) {
+                        console.warn('Cảnh báo dọn class_subjects sau khi xóa lớp:', csErr);
+                    }
+
+                    // 3. Gỡ tham chiếu lớp trong rbac_config VÀ cột rbac_class_subject_matrix của cán bộ/GV
+                    try {
+                        const { data: allUsers } = await clientDb
+                            .from('users')
+                            .select('student_id, role, rbac_config, rbac_class_subject_matrix')
+                            .range(0, 4999);
+
+                        const removeClassFromMatrix = (rawMatrix) => {
+                            let obj = rawMatrix;
+                            if (typeof obj === 'string') {
+                                try { obj = JSON.parse(obj); } catch (_) { obj = null; }
+                            }
+                            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+                                return { changed: false, value: rawMatrix };
+                            }
+                            let mxChanged = false;
+                            const nextMx = { ...obj };
+                            Object.keys(nextMx).forEach(k => {
+                                if (String(k || '').trim().toUpperCase() === cleanUpper) {
+                                    delete nextMx[k];
+                                    mxChanged = true;
+                                }
+                            });
+                            return { changed: mxChanged, value: nextMx };
+                        };
+
+                        for (const s of (allUsers || [])) {
+                            if (isStudentRow(s)) continue;
+                            const updatePayload = {};
+
+                            // 3a. Dọn rbac_config (assigned_classes, allowed_classes, created_classes, class_subject_matrix)
+                            let cfg = s.rbac_config;
+                            if (typeof cfg === 'string') {
+                                try { cfg = JSON.parse(cfg); } catch (_) { cfg = null; }
+                            }
+                            if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) {
+                                let cfgChanged = false;
+                                const nextCfg = { ...cfg };
+
+                                ['assigned_classes', 'allowed_classes', 'created_classes'].forEach(field => {
+                                    if (Array.isArray(cfg[field])) {
+                                        const filtered = cfg[field].filter(c => String(c || '').trim().toUpperCase() !== cleanUpper);
+                                        if (filtered.length !== cfg[field].length) {
+                                            nextCfg[field] = filtered;
+                                            cfgChanged = true;
+                                        }
+                                    }
+                                });
+
+                                const cfgMx = removeClassFromMatrix(cfg.class_subject_matrix);
+                                if (cfgMx.changed) {
+                                    nextCfg.class_subject_matrix = cfgMx.value;
+                                    cfgChanged = true;
+                                }
+
+                                if (cfgChanged) updatePayload.rbac_config = nextCfg;
+                            }
+
+                            // 3b. Dọn cột riêng rbac_class_subject_matrix
+                            const colMx = removeClassFromMatrix(s.rbac_class_subject_matrix);
+                            if (colMx.changed) {
+                                updatePayload.rbac_class_subject_matrix = colMx.value;
+                            }
+
+                            if (Object.keys(updatePayload).length > 0) {
+                                const { error: updErr } = await clientDb
+                                    .from('users')
+                                    .update(updatePayload)
+                                    .eq('student_id', s.student_id);
+                                if (updErr) console.warn(`Không dọn được phân quyền lớp của ${s.student_id}:`, updErr);
+                            }
+                        }
+                    } catch (cleanErr) {
+                        console.warn('Cảnh báo dọn rbac_config/matrix sau khi xóa lớp:', cleanErr);
+                    }
+
+                    // 4. Dọn cache trên RAM & localStorage để tạo phòng thi không kéo lại lớp cũ
+                    const stripClassFromProfileObj = (obj) => {
+                        if (!obj || typeof obj !== 'object') return;
+                        ['assigned_classes', 'allowed_classes', 'created_classes'].forEach(field => {
+                            if (Array.isArray(obj[field])) {
+                                obj[field] = obj[field].filter(c => String(c || '').trim().toUpperCase() !== cleanUpper);
+                            }
+                        });
+                        if (obj.class_subject_matrix && typeof obj.class_subject_matrix === 'object') {
+                            Object.keys(obj.class_subject_matrix).forEach(k => {
+                                if (String(k || '').trim().toUpperCase() === cleanUpper) {
+                                    delete obj.class_subject_matrix[k];
+                                }
+                            });
+                        }
+                        if (obj.rbac_class_subject_matrix && typeof obj.rbac_class_subject_matrix === 'object') {
+                            Object.keys(obj.rbac_class_subject_matrix).forEach(k => {
+                                if (String(k || '').trim().toUpperCase() === cleanUpper) {
+                                    delete obj.rbac_class_subject_matrix[k];
+                                }
+                            });
+                        }
+                        if (obj.rbac_config && typeof obj.rbac_config === 'object') {
+                            stripClassFromProfileObj(obj.rbac_config);
+                        }
+                    };
+                    stripClassFromProfileObj(window.current_rbac_profile);
+                    stripClassFromProfileObj(window.current_user_obj);
+
+                    try {
+                        for (let i = 0; i < localStorage.length; i++) {
+                            const lsKey = localStorage.key(i);
+                            if (!lsKey || !/teacher_.*class/i.test(lsKey)) continue;
+                            const raw = localStorage.getItem(lsKey);
+                            if (!raw || !raw.startsWith('[')) continue;
+                            const arr = JSON.parse(raw);
+                            if (Array.isArray(arr)) {
+                                const filtered = arr.filter(c => String(c || '').trim().toUpperCase() !== cleanUpper);
+                                if (filtered.length !== arr.length) {
+                                    localStorage.setItem(lsKey, JSON.stringify(filtered));
+                                }
+                            }
+                        }
+                    } catch (_) {}
+
+                    if (Array.isArray(window._rbacUsersCache)) {
+                        if (deleteStudentsToo) {
+                            const delSet = new Set(stuIds);
+                            window._rbacUsersCache = window._rbacUsersCache.filter(u => !delSet.has(u.student_id));
+                        }
+                        window._rbacUsersCache.forEach(u => {
+                            if (codeCandidates.includes(u.class_code)) u.class_code = null;
+                        });
+                    }
+                    if (Array.isArray(window._rbacClassesCache)) {
+                        window._rbacClassesCache = window._rbacClassesCache.filter(x => String(x?.code || '').trim().toUpperCase() !== cleanUpper);
+                    }
+                    window.reset_strict_teacher_scope_cache?.();
+                    window._adminCreatorCacheTs = 0;
+
+                    if (deleteStudentsToo) {
+                        const protectNote = staffIds.length > 0 ? ` (đã bảo vệ và gỡ mã lớp cho ${staffIds.length} TK cán bộ/GV)` : '';
+                        window.show_toast?.(`✅ Đã xóa lớp ${cleanUpper} và ${stuIds.length} tài khoản sinh viên${protectNote}!`);
+                    } else {
+                        window.show_toast?.(`✅ Đã xóa lớp ${cleanUpper} và chuyển ${(memberRows || []).length} tài khoản về nhóm Tự do.`);
+                    }
+
+                    if (typeof window.render_user_management === 'function') {
+                        window.render_user_management();
+                    }
+                    resolve(true);
+                } catch (err) {
+                    // Rollback class_code nếu bước xóa bảng classes lỗi sau khi đã gỡ mã lớp
+                    if (detachedBackup.length > 0) {
+                        try {
+                            const byCode = {};
+                            detachedBackup.forEach(item => {
+                                if (!byCode[item.class_code]) byCode[item.class_code] = [];
+                                byCode[item.class_code].push(item.student_id);
+                            });
+                            for (const [origCode, ids] of Object.entries(byCode)) {
+                                await clientDb.from('users').update({ class_code: origCode }).in('student_id', ids);
+                            }
+                        } catch (rbErr) {
+                            console.warn('Rollback class_code thất bại:', rbErr);
+                        }
+                    }
+                    console.error("Lỗi xóa lớp:", err);
+                    window.show_toast?.("❌ Lỗi khi xóa lớp: " + (err.message || err), true);
+                    resolve(false);
                 }
-                
-                // Tải lại giao diện
-                if (typeof window.render_user_management === 'function') {
-                    window.render_user_management();
-                }
-            } catch (err) {
-                console.error("Lỗi xóa lớp:", err);
-                window.show_toast("❌ Lỗi khi xóa lớp: " + err.message, true);
             }
-        }
-    );
+        );
+    });
 };
 
 // =========================================================================
@@ -4813,7 +5481,7 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
         // 1. Lấy danh sách sinh viên hiện có trên hệ thống (sắp xếp A-Z để đối chiếu STT cũ)
         const { data: dbStudentsRaw, error: errUsers } = await clientDb
             .from('users')
-            .select('student_id, full_name, class_code, ngay_sinh, khoa_hoc, nganh_hoc, thoi_diem_dang_ky')
+            .select('student_id, full_name, class_code, ngay_sinh, khoa_hoc, nganh_hoc, thoi_diem_dang_ky, study_status, study_note, study_status_at')
             .eq('class_code', classCode);
         if (errUsers) throw errUsers;
 
@@ -4920,6 +5588,9 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
                     existing_cc: item.existing_cc || "",
                     existing_note: item.existing_note || "",
                     is_in_db: Boolean(dbMatch),
+                    study_status: dbMatch?.study_status || 'active',
+                    study_note: dbMatch?.study_note || '',
+                    study_status_at: dbMatch?.study_status_at || '',
                     changeType: changeType,
                     changeNoteTag: changeNoteTag
                 };
@@ -4945,6 +5616,9 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
                         lan_hoc: "",
                         existing_cc: "",
                         existing_note: "",
+                        study_status: oldU.study_status || 'active',
+                        study_note: oldU.study_note || '',
+                        study_status_at: oldU.study_status_at || '',
                         changeType: 'REMOVED',
                         changeNoteTag: `[ĐÃ RÚT / KHÔNG CÓ TRONG FILE MỚI - STT cũ: ${oldU.old_stt}]`
                     });
@@ -5001,6 +5675,9 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
                     lan_hoc: "",
                     existing_cc: "",
                     existing_note: "",
+                    study_status: u.study_status || 'active',
+                    study_note: u.study_note || '',
+                    study_status_at: u.study_status_at || '',
                     changeType: 'UNCHANGED',
                     changeNoteTag: ''
                 };
@@ -5107,9 +5784,25 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
         const ktSlotHeaders = Array.from({ length: totalKtCols }, (_, i) => `Điểm KT${i + 1}`);
 
         // 6. Tính toán trước dữ liệu điểm & mảng điểm tăng dần của từng sinh viên
+        const STUDY_STATUS_EXPORT_LABELS = {
+            dropped: 'Nghỉ học',
+            reserved: 'Bảo lưu',
+            credit_transfer: 'Chuyển điểm'
+        };
+        const formatShortDate = (raw) => {
+            if (!raw) return '';
+            const d = new Date(raw);
+            if (isNaN(d.getTime())) return '';
+            return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+        };
+
         const computeStudentScoreProfile = (u) => {
             let stdIdClean = u.student_id;
             let myScores = (examResults || []).filter(r => String(r.student_id).trim().toLowerCase() === stdIdClean.toLowerCase());
+            let studyCode = String(u.study_status || 'active').trim().toLowerCase();
+            let studyLabel = STUDY_STATUS_EXPORT_LABELS[studyCode] || '';
+            let studyNoteText = String(u.study_note || '').trim();
+            let studyDateStr = formatShortDate(u.study_status_at);
             
             let initCC = (u.existing_cc !== "" && !isNaN(Number(u.existing_cc))) ? Number(u.existing_cc) : u.existing_cc;
             let scoreCols = { 'C': initCC, 'THI': '' };
@@ -5127,6 +5820,7 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
                     let studentExamTime = rec.submitted_at ? formatExamDate(rec.submitted_at) : info.dateStr;
 
                     if (!isNaN(numScore) && numScore >= 0) {
+                        // Luôn ưu tiên giữ nguyên điểm thật nếu SV từng dự thi
                         validScoresList.push(numScore);
                         scoreCols[info.assignedSlot] = numScore;
 
@@ -5139,10 +5833,13 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
                         noteDetails.push(`${info.displayLabel}: Vắng thi (${info.dateStr})`);
                         extraExamCols.push("Vắng (-1)");
                     } else {
-                        extraExamCols.push("");
+                        if (studyLabel && scoreCols[info.assignedSlot] === '') scoreCols[info.assignedSlot] = studyLabel;
+                        extraExamCols.push(studyLabel || "");
                     }
                 } else {
-                    extraExamCols.push("");
+                    // Chưa dự thi: nếu có trạng thái cố định thì điền chữ (không ảnh hưởng TB / tăng dần)
+                    if (studyLabel && scoreCols[info.assignedSlot] === '') scoreCols[info.assignedSlot] = studyLabel;
+                    extraExamCols.push(studyLabel || "");
                 }
             });
 
@@ -5150,12 +5847,16 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
             let sortedScoresAsc = [...validScoresList].sort((a, b) => a - b);
 
             let partsNote = [];
+            if (studyLabel) {
+                let extraInfo = [studyDateStr, studyNoteText].filter(Boolean).join(': ');
+                partsNote.push(`[${studyLabel}${extraInfo ? ' - ' + extraInfo : ''}]`);
+            }
             if (u.changeNoteTag) partsNote.push(u.changeNoteTag);
             if (noteDetails.length > 0) partsNote.push(`(${noteDetails.join(" | ")})`);
             else if (u.existing_note) partsNote.push(u.existing_note);
             let finalNoteStr = partsNote.join(" ");
 
-            let lanHocVal = u.lan_hoc !== "" ? u.lan_hoc : (validScoresList.length > 0 ? validScoresList.length : 1);
+            let lanHocVal = u.lan_hoc !== "" ? u.lan_hoc : (validScoresList.length > 0 ? validScoresList.length : (studyLabel ? "" : 1));
             let avgScore = validScoresList.length > 0
                 ? parseFloat((validScoresList.reduce((a, b) => a + b, 0) / validScoresList.length).toFixed(2))
                 : "";
@@ -5204,8 +5905,19 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
                 ...p.sortedScoresAsc
             ];
 
+            const studyStyleMap = {
+                dropped: 'STATUS_DROPPED',
+                reserved: 'STATUS_RESERVED',
+                credit_transfer: 'STATUS_TRANSFER'
+            };
+            let rowStyleType = p.u.changeType;
+            if (rowStyleType === 'UNCHANGED') {
+                const stKey = String(p.u.study_status || '').trim().toLowerCase();
+                if (studyStyleMap[stKey]) rowStyleType = studyStyleMap[stKey];
+            }
+
             return {
-                changeType: p.u.changeType,
+                changeType: rowStyleType,
                 s1Row: [
                     p.u.stt, p.stdIdClean, p.u.ho, p.u.ten, p.u.ngay_sinh, p.u.khoa_hoc, p.u.nganh_hoc,
                     p.u.thoi_diem_dang_ky, p.lanHocVal, p.scoreCols['C'],
@@ -5264,6 +5976,18 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
                 bgRgb = "FEE2E2"; // 🟥 Đỏ hồng nhạt
                 textRgb = "991B1B";
                 isBold = isBold || (colIdx === 1 || colIdx === totalCols - 1);
+            } else if (changeType === 'STATUS_DROPPED') {
+                bgRgb = "F1F5F9"; // ⬜ Xám nhạt = Nghỉ học
+                textRgb = "64748B";
+                isBold = isBold || (colIdx === totalCols - 1);
+            } else if (changeType === 'STATUS_RESERVED') {
+                bgRgb = "E0F2FE"; // 🟦 Xanh dương nhạt = Bảo lưu
+                textRgb = "0369A1";
+                isBold = isBold || (colIdx === totalCols - 1);
+            } else if (changeType === 'STATUS_TRANSFER') {
+                bgRgb = "F3E8FF"; // 🟪 Tím nhạt = Chuyển điểm
+                textRgb = "6B21A8";
+                isBold = isBold || (colIdx === totalCols - 1);
             }
 
             let alignH = "left";
@@ -5326,7 +6050,10 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
             "CHÚ THÍCH MÀU:",
             "🟩 Xanh lá = SV mới bổ sung",
             "🟨 Vàng = Đổi STT / Cập nhật thông tin",
-            "🟥 Đỏ (cuối bảng) = SV rút khỏi danh sách mới"
+            "🟥 Đỏ (cuối bảng) = SV rút khỏi danh sách mới",
+            "⬜ Xám = Nghỉ học",
+            "🟦 Xanh dương = Bảo lưu",
+            "🟪 Tím = Chuyển điểm"
         ]);
         s1Aoa.push([]);
         s1HeaderRows.add(s1Aoa.length);
@@ -5358,13 +6085,16 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
         if (ws1['B1']) ws1['B1'].s = { font: { name: "Arial", sz: 10, bold: true, color: { rgb: "065F46" } }, fill: { fgColor: { rgb: "DCFCE7" } }, border: thinBorder };
         if (ws1['C1']) ws1['C1'].s = { font: { name: "Arial", sz: 10, bold: true, color: { rgb: "854D0E" } }, fill: { fgColor: { rgb: "FEF9C3" } }, border: thinBorder };
         if (ws1['D1']) ws1['D1'].s = { font: { name: "Arial", sz: 10, bold: true, color: { rgb: "991B1B" } }, fill: { fgColor: { rgb: "FEE2E2" } }, border: thinBorder };
+        if (ws1['E1']) ws1['E1'].s = { font: { name: "Arial", sz: 10, bold: true, color: { rgb: "475569" } }, fill: { fgColor: { rgb: "F1F5F9" } }, border: thinBorder };
+        if (ws1['F1']) ws1['F1'].s = { font: { name: "Arial", sz: 10, bold: true, color: { rgb: "0369A1" } }, fill: { fgColor: { rgb: "E0F2FE" } }, border: thinBorder };
+        if (ws1['G1']) ws1['G1'].s = { font: { name: "Arial", sz: 10, bold: true, color: { rgb: "6B21A8" } }, fill: { fgColor: { rgb: "F3E8FF" } }, border: thinBorder };
 
         ws1['!cols'] = [
             { wch: 6 }, { wch: 16 }, { wch: 22 }, { wch: 11 },
             { wch: 13 }, { wch: 12 }, { wch: 20 }, { wch: 18 }, { wch: 9 },
-            { wch: 9 },
-            ...ktSlotHeaders.map(() => ({ wch: 9 })),
-            { wch: 11 },
+            { wch: 12 },
+            ...ktSlotHeaders.map(() => ({ wch: 13 })),
+            { wch: 13 },
             ...sortedColHeaders.map(() => ({ wch: 16 })),
             { wch: 60 }
         ];
@@ -6146,68 +6876,110 @@ window.switch_dm_tab = function(tabId) {
     }
 };
 
+window.jump_to_rbac_from_user_modal = async function(studentId) {
+    const targetId = String(studentId || '').trim();
+
+    if (typeof window.open_rbac_permission_studio !== 'function') {
+        if (typeof window.show_toast === 'function') {
+            window.show_toast('⚠️ Chưa nạp được hàm window.open_rbac_permission_studio!', true);
+        }
+        return;
+    }
+
+    if (typeof window.has_permission === 'function' && !window.has_permission('sys_manage_rbac')) {
+        if (typeof window.show_toast === 'function') {
+            window.show_toast('⚠️ Tài khoản hiện tại không có quyền mở RBAC Studio V3!', true);
+        }
+        return;
+    }
+
+    document.getElementById('data_manager_modal')?.remove();
+
+    try {
+        await Promise.resolve(window.open_rbac_permission_studio());
+    } catch (err) {
+        console.error('Lỗi mở RBAC Studio V3:', err);
+        if (typeof window.show_toast === 'function') {
+            window.show_toast('❌ Không mở được RBAC Studio V3: ' + (err.message || err), true);
+        }
+        return;
+    }
+
+    // Dừng ngay nếu modal RBAC Studio V3 không được mở
+    if (!document.getElementById('rbac_permission_studio_modal')) return;
+    if (!targetId || typeof window.select_rbac_user_for_edit !== 'function') return;
+
+    if (typeof window.switch_rbac_studio_mode === 'function') {
+        window.switch_rbac_studio_mode('users');
+    }
+
+    const targetLower = targetId.toLowerCase();
+    for (let i = 0; i < 40; i++) {
+        const cache = Array.isArray(window._rbacUsersCache) ? window._rbacUsersCache : [];
+        const found = cache.find(u => String(u.student_id || '').trim().toLowerCase() === targetLower);
+        const editorReady = Boolean(document.getElementById('rbac_detail_editor_box'));
+        if (found && editorReady) {
+            try {
+                if (typeof window.switch_rbac_studio_mode === 'function') {
+                    window.switch_rbac_studio_mode('users');
+                }
+                window.select_rbac_user_for_edit(found.student_id);
+                document.querySelector('#rbac_users_list_box .rbac-user-row.active')
+                    ?.scrollIntoView({ block: 'nearest' });
+            } catch (selErr) {
+                console.warn('Không tự chọn được tài khoản trong RBAC Studio:', selErr);
+            }
+            return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    if (typeof window.show_toast === 'function') {
+        window.show_toast(`ℹ️ Đã mở RBAC Studio V3 — hãy tìm mã "${targetId}" ở danh sách bên trái.`);
+    }
+};
+
 // =========================================================================
-// 🚀 GIAO DIỆN SỬA THÔNG TIN TÀI KHOẢN & PHÂN QUYỀN (TRÀN VIỀN 100%)
+// 🚀 GIAO DIỆN TẠO / SỬA THÔNG TIN TÀI KHOẢN CƠ BẢN (PHÂN QUYỀN TẬP TRUNG Ở RBAC STUDIO V3)
 // =========================================================================
 window.open_data_manager = function(activeTab = 'tab_user', uname='', pwd='', role='k12', fname='', perms='', classCode='') {
     let existingModal = document.getElementById('data_manager_modal');
     if (existingModal) existingModal.remove();
 
-    // 🎯 LOGIC GỐC CỦA THẦY (GIỮ NGUYÊN 100%)
-    let pList = perms === 'all' ? ['all'] : perms.split(',').map(s => s.trim().toLowerCase());
-    let hasP = (key, act) => { 
-        if (pList.includes('all')) return true; 
-        if (act === 'system') return pList.includes(`system_${key}`); 
-        if (act === 'stats') return pList.includes(`${key}_stats`) || pList.includes('stats_view') || pList.includes('stats_all') || pList.includes('stats'); 
-        if (act === 'edit') return pList.includes(`${key}_edit`); 
-        if (act === 'view') return pList.includes(`${key}_view`) || pList.includes(`${key}_edit`) || pList.includes(key); 
-        return false; 
-    };
-    
-    let groupedSubjects = {};
-    Object.keys(window.subjectConfig || {}).forEach(k => { 
-        let grp = window.subjectConfig[k].role || 'Khác'; 
-        if(!groupedSubjects[grp]) groupedSubjects[grp] = []; 
-        groupedSubjects[grp].push(k); 
-    });
+    const esc = (v) => String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 
-    // 🎨 UI MỚI CHO DANH SÁCH CHECKBOX PHÂN QUYỀN
-    let subjectsCheckboxes = "";
-    Object.keys(groupedSubjects).forEach(grp => {
-        let grpLower = grp.toLowerCase();
-        subjectsCheckboxes += `
-        <div class="mb-3 p-3 rounded-3 shadow-sm border border-secondary" style="background: rgba(0,0,0,0.15);">
-            <div class="d-flex justify-content-between align-items-center border-bottom border-secondary pb-3 mb-3">
-                <div class="text-warning fw-bold text-uppercase" style="font-size: 0.85rem;"><i class="bi bi-folder-fill me-2"></i> ${grp}</div>
-                <div class="d-flex gap-2 text-center">
-                    <div style="width: 40px;"><label class="text-white-50 fw-bold d-block mb-1" style="font-size: 0.6rem;">XEM</label><input type="checkbox" class="form-check-input switch-sm chk-view chk-group custom-switch-view m-0" data-base="${grpLower}" ${hasP(grpLower, 'view')?'checked':''} onchange="window.handle_perm_change(this)"></div>
-                    <div style="width: 40px;"><label class="text-white-50 fw-bold d-block mb-1" style="font-size: 0.6rem;">SỬA</label><input type="checkbox" class="form-check-input switch-sm chk-edit chk-group custom-switch-edit m-0" data-base="${grpLower}" ${hasP(grpLower, 'edit')?'checked':''} onchange="window.handle_perm_change(this)"></div>
-                    <div style="width: 40px;"><label class="text-white-50 fw-bold d-block mb-1" style="font-size: 0.6rem; color: #c084fc !important;">T.KÊ</label><input type="checkbox" class="form-check-input switch-sm chk-stats chk-group custom-switch-stats m-0" data-base="${grpLower}" ${hasP(grpLower, 'stats')?'checked':''} onchange="window.handle_perm_change(this)"></div>
-                </div>
-            </div>`;
-        groupedSubjects[grp].forEach(subjKey => {
-            subjectsCheckboxes += `
-            <div class="d-flex justify-content-between align-items-center px-2 py-2 mb-2 rounded" style="background: rgba(255,255,255,0.02);">
-                <div class="text-white text-truncate pe-2 fw-bold" style="font-size: 0.85rem;"><i class="bi bi-dot text-info fs-5"></i> ${window.subjectNames ? window.subjectNames[subjKey] : subjKey}</div>
-                <div class="d-flex gap-2 text-center flex-shrink-0">
-                    <div style="width: 40px;"><input type="checkbox" class="form-check-input switch-sm chk-view custom-switch-view m-0" data-base="${subjKey.toLowerCase()}" data-group="${grpLower}" ${hasP(subjKey.toLowerCase(), 'view')?'checked':''} onchange="window.handle_perm_change(this)"></div>
-                    <div style="width: 40px;"><input type="checkbox" class="form-check-input switch-sm chk-edit custom-switch-edit m-0" data-base="${subjKey.toLowerCase()}" data-group="${grpLower}" ${hasP(subjKey.toLowerCase(), 'edit')?'checked':''} onchange="window.handle_perm_change(this)"></div>
-                    <div style="width: 40px;"><input type="checkbox" class="form-check-input switch-sm chk-stats custom-switch-stats m-0" data-base="${subjKey.toLowerCase()}" data-group="${grpLower}" ${hasP(subjKey.toLowerCase(), 'stats')?'checked':''} onchange="window.handle_perm_change(this)"></div>
-                </div>
-            </div>`;
-        });
-        subjectsCheckboxes += `</div>`;
-    });
+    const isEdit = Boolean(String(uname || '').trim());
+    const roleVal = String(role || 'k12').trim();
+    const isAdminNow = (roleVal === 'all' || roleVal === 'admin');
+
+    const stdRoles = [
+        ['medical', 'medical (Sinh viên Y)'],
+        ['k12', 'k12 (Sinh viên / Học sinh)'],
+        ['teacher', 'teacher (Giảng viên)'],
+        ['ktyh_head', 'ktyh_head (Lãnh đạo Bộ môn)'],
+        ['ktyh_dean', 'ktyh_dean (Lãnh đạo Khoa)'],
+        ['ktyh_academic', 'ktyh_academic (Giáo vụ / Đào tạo)'],
+        ['ktyh_specialist', 'ktyh_specialist (Chuyên viên KTYH)'],
+        ['timekeeper', 'timekeeper (Chấm công)'],
+        ['proctor', 'proctor (Giám thị phòng thi)'],
+        ['admin', 'admin (Quản trị viên)'],
+        ['all', 'all (Admin tối cao)']
+    ];
+    let roleOptionsHtml = stdRoles.map(([k, lbl]) =>
+        `<option value="${esc(k)}" ${roleVal === k ? 'selected' : ''}>${esc(lbl)}</option>`
+    ).join('');
+    if (!stdRoles.some(([k]) => k === roleVal)) {
+        roleOptionsHtml += `<option value="${esc(roleVal)}" selected>${esc(roleVal)}</option>`;
+    }
 
     let modalHtml = `
     <style>
-        .switch-sm { width: 34px !important; height: 18px !important; cursor: pointer; }
-        .custom-switch-view:checked { background-color: #10b981 !important; border-color: #10b981 !important; }
-        .custom-switch-edit:checked { background-color: #f59e0b !important; border-color: #f59e0b !important; }
-        .custom-switch-stats:checked { background-color: #a855f7 !important; border-color: #a855f7 !important; }
         .custom-switch-admin:checked { background-color: #ef4444 !important; border-color: #ef4444 !important; }
-        .chk-system:checked { background-color: #0ea5e9 !important; border-color: #0ea5e9 !important; }
-        
         @media (max-width: 767.98px) {
             .mobile-px-half { padding-left: 0.5px !important; padding-right: 0.5px !important; }
             .mobile-margin-0 { margin-left: 0 !important; margin-right: 0 !important; }
@@ -6221,75 +6993,69 @@ window.open_data_manager = function(activeTab = 'tab_user', uname='', pwd='', ro
             box-shadow: 0 2px 5px rgba(0,0,0,0.1) !important;
         }
     </style>
-    
+
     <div id="data_manager_modal" class="position-fixed top-0 start-0 w-100 h-100 d-flex flex-column animate__animated animate__fadeInRight" style="background: #212529; z-index: 99999; overflow: hidden;">
-        
-        <!-- HEADER ĐỒNG BỘ NATIVE APP -->
         <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark flex-shrink-0">
             <button class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 shadow-none bg-transparent border-0" onclick="document.getElementById('data_manager_modal').remove()">
                 <i class="bi bi-chevron-left fs-4"></i><span class="d-none d-md-inline ms-1">Thoát</span>
             </button>
-            <h6 class="text-white fw-bold mb-0 text-center flex-grow-1 text-truncate px-2 text-uppercase" style="font-size: 1.1rem; letter-spacing: 0.5px;">
-                TÀI KHOẢN & PHÂN QUYỀN
+            <h6 class="text-white fw-bold mb-0 text-center flex-grow-1 text-truncate px-2 text-uppercase" style="font-size: 1.05rem; letter-spacing: 0.5px;">
+                ${isEdit ? 'SỬA THÔNG TIN TÀI KHOẢN' : 'TẠO TÀI KHOẢN MỚI'}
             </h6>
             <div style="width: 40px;" class="d-block d-md-none"></div>
             <div style="width: 85px;" class="d-none d-md-block"></div>
         </div>
 
-        <!-- BODY TRƯỢT TỰ DO VỚI MÉP 0.5PX MOBILE -->
-        <div class="flex-grow-1 overflow-auto custom-scrollbar p-0 p-md-3" style="background: transparent;">
-            <div class="mx-auto mobile-px-half mt-2 mt-md-0" style="max-width: 800px;">
-                
+        <div class="flex-grow-1 overflow-auto custom-scrollbar p-2 p-md-3" style="background: transparent;">
+            <div class="mx-auto mobile-px-half mt-2 mt-md-0" style="max-width: 720px;">
                 <div class="row g-2 mb-3 mobile-margin-0">
                     <div class="col-12 col-md-6">
-                        <label class="text-white-50 small fw-bold px-1 mb-1">ID Sinh viên <span class="text-danger">*</span></label>
-                        <input type="text" id="modal_u_id" class="form-control bg-dark text-white border-secondary unified-input fw-bold" value="${uname}" ${uname ? 'readonly style="opacity:0.6"' : 'placeholder="VD: 241030..."'}>
+                        <label class="text-white-50 small fw-bold px-1 mb-1">ID tài khoản <span class="text-danger">*</span></label>
+                        <input type="text" id="modal_u_id" class="form-control bg-dark text-white border-secondary unified-input fw-bold" value="${esc(uname)}" ${isEdit ? 'readonly style="opacity:0.6"' : 'placeholder="VD: 241030..."'}>
                     </div>
                     <div class="col-12 col-md-6">
-                        <label class="text-white-50 small fw-bold px-1 mb-1">Mật khẩu <span class="text-danger">*</span></label>
-                        <input type="text" id="modal_u_pass" class="form-control bg-dark text-white border-secondary unified-input fw-bold" value="${pwd}" placeholder="Mật khẩu">
+                        <label class="text-white-50 small fw-bold px-1 mb-1">Mật khẩu ${isEdit ? '' : '<span class="text-danger">*</span>'}</label>
+                        <input type="text" id="modal_u_pass" class="form-control bg-dark text-white border-secondary unified-input fw-bold" value="${esc(pwd)}" placeholder="${isEdit ? 'Trống = giữ mật khẩu cũ' : 'Nhập mật khẩu...'}">
                     </div>
                 </div>
-                
+
                 <div class="mb-3 mobile-margin-0">
-                    <label class="text-white-50 small fw-bold px-1 mb-1">Họ và Tên</label>
-                    <input type="text" id="modal_u_name" class="form-control bg-dark text-info border-secondary unified-input fw-bold shadow-sm" value="${fname}" placeholder="Nhập họ tên đầy đủ...">
+                    <label class="text-white-50 small fw-bold px-1 mb-1">Họ và Tên <span class="text-danger">*</span></label>
+                    <input type="text" id="modal_u_name" class="form-control bg-dark text-info border-secondary unified-input fw-bold shadow-sm" value="${esc(fname)}" placeholder="Nhập họ tên đầy đủ...">
                 </div>
 
                 <div class="row g-2 mb-4 mobile-margin-0">
                     <div class="col-6">
                         <label class="text-white-50 small fw-bold px-1 mb-1">Nhóm Role</label>
-                        <select id="modal_u_role" class="form-select bg-dark text-white border-secondary unified-input fw-bold shadow-sm">
-                            <option value="medical" ${role==='medical'?'selected':''}>medical (Sinh viên Y)</option>
-                            <option value="k12" ${role==='k12'?'selected':''}>k12 (Sinh viên)</option>
-                            <option value="teacher" ${role==='teacher'?'selected':''}>teacher (Giảng viên)</option>
-                            <option value="ktyh_head" ${role==='ktyh_head'?'selected':''}>ktyh_head (Lãnh đạo Bộ môn)</option>
-                            <option value="ktyh_dean" ${role==='ktyh_dean'?'selected':''}>ktyh_dean (Lãnh đạo Khoa)</option>
-                            <option value="admin" ${role==='admin'?'selected':''}>admin (Quản trị viên)</option>
-                            ${(!['medical', 'k12', 'teacher', 'ktyh_head', 'ktyh_dean', 'admin', 'all'].includes(role)) ? `<option value="${role}" selected>${role}</option>` : ''}
+                        <select id="modal_u_role" class="form-select bg-dark text-white border-secondary unified-input fw-bold shadow-sm" onchange="document.getElementById('modal_u_isadmin').checked=(this.value==='all'||this.value==='admin');">
+                            ${roleOptionsHtml}
                         </select>
                     </div>
                     <div class="col-6">
                         <label class="text-white-50 small fw-bold px-1 mb-1">Mã Lớp</label>
-                        <input type="text" id="modal_u_class" class="form-control bg-dark text-warning border-secondary unified-input fw-bold shadow-sm" value="${classCode}" placeholder="VD: XN_K21">
+                        <input type="text" id="modal_u_class" class="form-control bg-dark text-warning border-secondary unified-input fw-bold shadow-sm" value="${esc(classCode)}" placeholder="VD: XN_K21">
                     </div>
                 </div>
-                
-                <div class="d-flex justify-content-between align-items-center p-3 mb-4 rounded-3 shadow-sm mx-0 mx-md-0 border border-danger border-opacity-50" style="background: rgba(239, 68, 68, 0.1);">
-                    <div class="text-danger fw-bold" style="font-size: 0.95rem;"><i class="bi bi-star-fill me-2"></i> QUYỀN ADMIN TỐI CAO</div>
+
+                <div class="d-flex justify-content-between align-items-center p-3 mb-4 rounded-3 shadow-sm border border-danger border-opacity-50" style="background: rgba(239, 68, 68, 0.1);">
+                    <div class="text-danger fw-bold" style="font-size: 0.92rem;"><i class="bi bi-star-fill me-2"></i>QUYỀN ADMIN TỐI CAO</div>
                     <div class="form-check form-switch m-0 p-0">
-                        <input class="form-check-input custom-switch-admin ms-0 mt-0" type="checkbox" id="modal_u_isadmin" ${role==='all'||role==='admin'?'checked':''} onchange="document.getElementById('matrix_wrapper').style.display = this.checked ? 'none' : 'block'" style="width: 44px; height: 24px; cursor: pointer;">
+                        <input class="form-check-input custom-switch-admin ms-0 mt-0" type="checkbox" id="modal_u_isadmin" ${isAdminNow ? 'checked' : ''} onchange="let s=document.getElementById('modal_u_role'); if(this.checked){if(s.value!=='admin'&&s.value!=='all') s.value='all';}else{if(s.value==='all'||s.value==='admin') s.value='k12';}" style="width: 44px; height: 24px; cursor: pointer;">
                     </div>
                 </div>
-                
-                <div id="matrix_wrapper" style="display: ${role==='all'||role==='admin'?'none':'block'};" class="mx-0 mx-md-0">
-                    <div class="text-info fw-bold mb-3 text-uppercase px-1" style="font-size: 0.85rem;"><i class="bi bi-ui-checks-grid me-1"></i> PHÂN QUYỀN THEO MÔN HỌC</div>
-                    ${subjectsCheckboxes}
+
+                <div class="p-3 rounded-3 border border-info border-opacity-50 text-center" style="background: rgba(14, 165, 233, 0.08);">
+                    <div class="text-info fw-bold mb-1" style="font-size: 0.9rem;"><i class="bi bi-shield-lock-fill me-1"></i>PHÂN QUYỀN TẬP TRUNG TẠI RBAC STUDIO V3</div>
+                    <div class="text-white-50 small mb-3">
+                        Lưu tại đây sẽ giữ nguyên quyền môn học, lớp phụ trách và cấu hình nâng cao hiện có (tránh xung đột dữ liệu).
+                    </div>
+                    <button type="button" class="btn btn-sm btn-info text-dark fw-bold rounded-pill px-4 py-2" data-student-id="${esc(uname)}" onclick="window.jump_to_rbac_from_user_modal(this.dataset.studentId)">
+                        <i class="bi bi-box-arrow-up-right me-1"></i>Mở RBAC Studio V3 để phân quyền
+                    </button>
                 </div>
             </div>
         </div>
-        
-        <!-- FOOTER NÚT TRÀN VIỀN -->
+
         <div class="border-top border-secondary bg-transparent flex-shrink-0 d-flex w-100">
             <button type="button" class="btn fw-bold py-3 flex-grow-1 text-danger bg-transparent border-0 border-end border-secondary" style="border-radius: 0;" onclick="document.getElementById('data_manager_modal').remove()">
                 HỦY BỎ
@@ -6299,7 +7065,7 @@ window.open_data_manager = function(activeTab = 'tab_user', uname='', pwd='', ro
             </button>
         </div>
     </div>`;
-    
+
     document.body.insertAdjacentHTML('beforeend', modalHtml);
 };
 
@@ -7774,25 +8540,45 @@ window.open_edit_exam_modal = function(examJsonStr) {
     (async function fetchDataForEdit() {
         try {
             const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-            const { data: users } = await clientDb.from('users').select('student_id, full_name, class_code, role');
-            
-            if (users) {
-                window.all_users_for_search = users; 
-            }
-            
-            let cSet = new Set();
-            users.forEach(u => {
-                let c = u.class_code || u.role;
-                if (c && c.trim() !== '') {
-                    let cleanC = c.trim().toUpperCase();
-                    if (cleanC !== 'ALL') cSet.add(cleanC); 
-                }
+            const scope = await window.get_strict_teacher_scope?.(true);
+            const isAdmin = Boolean(scope?.isAdmin);
+            const managedClasses = scope?.managedClasses || new Set();
+            const teacherId = String(scope?.teacherId || '').trim().toLowerCase();
+
+            const { data: users } = await clientDb.from('users').select('*').range(0, 4999);
+            const allUsers = Array.isArray(users) ? users : [];
+
+            // 1. Gom toàn bộ mã lớp của hệ thống (dùng class_code, KHÔNG lấy role làm tên lớp)
+            let allClassSet = new Set(Array.from(managedClasses));
+            allUsers.forEach(u => {
+                let r = String(u.role || '').trim().toLowerCase();
+                if (r === 'admin' || r === 'superadmin' || r === 'teacher' || r === 'giang_vien') return;
+                let cleanC = String(u.class_code || u.class_name || '').trim().toUpperCase();
+                if (cleanC && cleanC !== 'ALL') allClassSet.add(cleanC);
             });
-            let classList = Array.from(cSet).sort();
-            
+
+            // 2. Lọc danh sách Lớp được thi: Admin thấy tất cả, Giảng viên chỉ thấy lớp mình quản lý
+            let classList = Array.from(allClassSet)
+                .filter(c => isAdmin || managedClasses.has(c))
+                .sort();
+
+            // 3. Lọc danh sách SV cho mục "Thêm sinh viên thi bù / đặc cách":
+            //    Chỉ giữ SV do chính giảng viên tạo hoặc thuộc lớp giảng viên quản lý
+            window.all_users_for_search = allUsers.filter(u => {
+                let r = String(u.role || '').trim().toLowerCase();
+                if (r === 'admin' || r === 'superadmin' || r === 'teacher' || r === 'giang_vien') return false;
+                if (isAdmin) return true;
+
+                let creator = String(u.created_by ?? u.teacher_id ?? u.added_by ?? u.owner_id ?? '').trim().toLowerCase();
+                if (creator) return creator === teacherId;
+
+                let cls = String(u.class_code || u.class_name || '').trim().toUpperCase();
+                return Boolean(cls && managedClasses.has(cls));
+            });
+
             let allowedArr = (ex.users || "").split(',').map(s => s.trim().toUpperCase()).filter(s => s !== "");
             let listHtml = '';
-            
+
             classList.forEach(c => {
                 let isChecked = allowedArr.includes(c);
                 listHtml += `
@@ -7800,15 +8586,17 @@ window.open_edit_exam_modal = function(examJsonStr) {
                     <input type="checkbox" class="form-check-input m-0 chk-class-item flex-shrink-0" value="${c}" ${isChecked ? 'checked' : ''}>
                     <span class="text-white text-truncate" style="font-size: 0.8rem;">${c}</span>
                 </label>`;
-                
-                let idx = allowedArr.indexOf(c);
-                if (idx > -1) allowedArr.splice(idx, 1);
             });
-            
-            window.current_extra_users = allowedArr.filter(x => x !== 'ALL');
-            window.render_extra_user_tags(); 
-            
-            document.getElementById('edit_class_list').innerHTML = listHtml || '<div class="text-white-50 small w-100 text-center mt-3">Không tìm thấy dữ liệu lớp học</div>';
+
+            // Chỉ giữ lại các MSSV đặc cách hợp lệ (loại bỏ tên lớp & loại bỏ SV của giảng viên khác)
+            const allowedStudentSet = new Set(window.all_users_for_search.map(u => String(u.student_id || '').trim().toUpperCase()));
+            window.current_extra_users = allowedArr.filter(x =>
+                x !== 'ALL' && !allClassSet.has(x) && (isAdmin || allowedStudentSet.has(x))
+            );
+            window.render_extra_user_tags();
+
+            document.getElementById('edit_class_list').innerHTML = listHtml ||
+                '<div class="text-warning small w-100 text-center mt-3">Bạn chưa được phân công lớp nào để mở thi.</div>';
 
         } catch(e) {
             document.getElementById('edit_class_list').innerHTML = '<div class="text-danger small w-100 text-center mt-3">Lỗi tải dữ liệu từ máy chủ!</div>';
@@ -8684,22 +9472,41 @@ window.show_online_exam_modal = async function(defaultTime) {
     (async function fetchDataForCreate() {
         try {
             const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-            const { data: users } = await clientDb.from('users').select('student_id, full_name, class_code, role');
-            
-            if (users) {
-                window.all_users_for_search = users;
-            }
-            
-            let cSet = new Set();
-            users.forEach(u => {
-                let c = u.class_code || u.role;
-                if (c && c.trim() !== '') {
-                    let cleanC = c.trim().toUpperCase();
-                    if (cleanC !== 'ALL') cSet.add(cleanC); 
-                }
+            const scope = await window.get_strict_teacher_scope?.(true);
+            const isAdmin = Boolean(scope?.isAdmin);
+            const managedClasses = scope?.managedClasses || new Set();
+            const teacherId = String(scope?.teacherId || '').trim().toLowerCase();
+
+            const { data: users } = await clientDb.from('users').select('*').range(0, 4999);
+            const allUsers = Array.isArray(users) ? users : [];
+
+            // 1. Gom toàn bộ mã lớp từ cột class_code
+            let allClassSet = new Set(Array.from(managedClasses));
+            allUsers.forEach(u => {
+                let r = String(u.role || '').trim().toLowerCase();
+                if (r === 'admin' || r === 'superadmin' || r === 'teacher' || r === 'giang_vien') return;
+                let cleanC = String(u.class_code || u.class_name || '').trim().toUpperCase();
+                if (cleanC && cleanC !== 'ALL') allClassSet.add(cleanC);
             });
-            let classList = Array.from(cSet).sort();
-            
+
+            // 2. Chỉ hiển thị các lớp thuộc quyền quản lý của giảng viên này
+            let classList = Array.from(allClassSet)
+                .filter(c => isAdmin || managedClasses.has(c))
+                .sort();
+
+            // 3. Chỉ nạp SV do chính giảng viên tạo hoặc thuộc lớp giảng viên quản lý vào bộ tìm kiếm đặc cách
+            window.all_users_for_search = allUsers.filter(u => {
+                let r = String(u.role || '').trim().toLowerCase();
+                if (r === 'admin' || r === 'superadmin' || r === 'teacher' || r === 'giang_vien') return false;
+                if (isAdmin) return true;
+
+                let creator = String(u.created_by ?? u.teacher_id ?? u.added_by ?? u.owner_id ?? '').trim().toLowerCase();
+                if (creator) return creator === teacherId;
+
+                let cls = String(u.class_code || u.class_name || '').trim().toUpperCase();
+                return Boolean(cls && managedClasses.has(cls));
+            });
+
             let listHtml = '';
             classList.forEach(c => {
                 listHtml += `
@@ -8708,9 +9515,10 @@ window.show_online_exam_modal = async function(defaultTime) {
                     <span class="text-white" style="font-size: 0.8rem;">${c}</span>
                 </label>`;
             });
-            
-            document.getElementById('edit_class_list').innerHTML = listHtml || '<div class="text-white-50 small w-100 text-center mt-3">Không tìm thấy dữ liệu lớp học</div>';
-            window.render_extra_user_tags(); // Vẽ vùng badge trống chuẩn bị nhận data
+
+            document.getElementById('edit_class_list').innerHTML = listHtml ||
+                '<div class="text-warning small w-100 text-center mt-3">Bạn chưa được phân công lớp nào để mở thi.</div>';
+            window.render_extra_user_tags();
 
         } catch(e) {
             document.getElementById('edit_class_list').innerHTML = '<div class="text-danger small w-100 text-center mt-3">Lỗi tải dữ liệu từ máy chủ!</div>';
@@ -8786,42 +9594,7 @@ window.force_kick_student = function(title, msg, isPermanent) {
     document.body.insertAdjacentHTML('beforeend', html);
 };
 
-// =========================================================================
-// 🚀 KẾT NỐI REALTIME CHO BẢNG QUẢN LÝ PHÒNG THI
-// =========================================================================
-window.active_troubleshoot_subscription = null; // Biến lưu giữ kênh kết nối
-
-window.enable_realtime_troubleshoot = function(examCode) {
-    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-    
-    // Xóa kết nối cũ nếu có để tránh bị lặp
-    if (window.active_troubleshoot_subscription) {
-        clientDb.removeChannel(window.active_troubleshoot_subscription);
-    }
-
-    // Mở kênh lắng nghe trực tiếp vào bảng điểm
-    window.active_troubleshoot_subscription = clientDb.channel('troubleshoot_channel')
-        .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: 'exam_results', filter: `exam_code=eq.${examCode}` },
-            (payload) => {
-                console.log("🔥 Phát hiện thay đổi trong phòng thi (Điểm/Nộp bài):", payload);
-                // 🎯 Bí quyết ở đây: Tự động gọi lại hàm tải dữ liệu ngầm để update list
-                window.fetch_troubleshoot_data(examCode);
-            }
-        )
-        // Nếu thầy có lưu trạng thái "Đang thi" / "Rời tab" ở bảng khác (ví dụ: exam_sync), bỏ comment đoạn dưới
-        /*
-        .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: 'exam_sync', filter: `exam_code=eq.${examCode}` },
-            (payload) => {
-                window.fetch_troubleshoot_data(examCode);
-            }
-        )
-        */
-        .subscribe();
-};
+// (Đã xóa đoạn khai báo trùng enable_realtime_troubleshoot)
 
 // Hàm đóng Modal an toàn, tự động ngắt kết nối mạng để nhẹ máy
 window.close_student_control_modal = function(modalId) {
@@ -9169,7 +9942,10 @@ window.enable_realtime_troubleshoot = function(examCode) {
         clientDb.removeChannel(window.active_troubleshoot_subscription);
     }
     
-    window._tsDebounceTimer = null;
+    if (window._tsDebounceTimer) {
+        clearTimeout(window._tsDebounceTimer);
+        window._tsDebounceTimer = null;
+    }
     window.active_troubleshoot_subscription = clientDb.channel('troubleshoot-' + examCode)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'exam_results', filter: 'exam_code=eq.' + examCode }, (payload) => {
             // Gom tất cả tín hiệu trong 2.5 giây thành 1 lần cập nhật duy nhất -> Không bao giờ giật khi vuốt
@@ -9838,79 +10614,176 @@ window.remove_subject = function(code) {
     });
 };
 
-// --- 2. QUẢN LÝ PHÂN QUYỀN TÀI KHOẢN (ĐÃ FIX TRẠNG THÁI NÚT VÀ MODAL) ---
+// --- 2. LƯU THÔNG TIN TÀI KHOẢN CƠ BẢN (GIỮ NGUYÊN PHÂN QUYỀN RBAC) ---
 window.save_user_to_sheet = async function(btn) {
-    let studentId = document.getElementById('modal_u_id').value.trim();
-    let pass = document.getElementById('modal_u_pass').value.trim();
-    let fullName = document.getElementById('modal_u_name').value.trim();
-    let isAdmin = document.getElementById('modal_u_isadmin').checked; 
-    
+    let idInput = document.getElementById('modal_u_id');
+    let studentId = idInput?.value?.trim() || '';
+    let isEdit = Boolean(idInput?.readOnly);
+    let pass = document.getElementById('modal_u_pass')?.value?.trim() || '';
+    let fullName = document.getElementById('modal_u_name')?.value?.trim() || '';
+    let classCode = document.getElementById('modal_u_class')?.value?.trim().toUpperCase() || null;
+    let isAdmin = Boolean(document.getElementById('modal_u_isadmin')?.checked);
+
     let roleInput = document.getElementById('modal_u_role');
-    let userRole = roleInput ? roleInput.value.trim() : (isAdmin ? 'all' : 'medical'); 
-    if (isAdmin) userRole = 'all';
+    let userRole = roleInput ? roleInput.value.trim() : (isAdmin ? 'all' : 'k12');
+    if (isAdmin && userRole !== 'admin') userRole = 'all';
 
-    let finalPerms = "all";
-    if (!isAdmin) {
-        let pArr = [];
-        document.querySelectorAll('.chk-system:checked').forEach(c => pArr.push(c.value));
-        document.querySelectorAll('.chk-edit:checked').forEach(c => pArr.push(c.getAttribute('data-base') + '_edit'));
-        document.querySelectorAll('.chk-view:checked').forEach(c => { 
-            let base = c.getAttribute('data-base'); 
-            if (!pArr.includes(base + '_edit')) pArr.push(base + '_view'); 
-        });
-        document.querySelectorAll('.chk-stats:checked').forEach(c => pArr.push(c.getAttribute('data-base') + '_stats'));
-        finalPerms = pArr.join(', ');
-    }
+    if (!studentId) return window.show_toast("⚠️ Vui lòng nhập Mã ID!", true);
+    if (!fullName) return window.show_toast("⚠️ Vui lòng nhập Họ và Tên!", true);
+    if (!isEdit && !pass) return window.show_toast("⚠️ Vui lòng nhập Mật khẩu cho tài khoản mới!", true);
 
-    if (!studentId) {
-        return window.show_toast("⚠️ Vui lòng nhập Mã ID sinh viên!", true);
-    }
-
-    let userPayload = { 
-        student_id: studentId, 
-        full_name: fullName, 
-        role: userRole, 
-        permissions: finalPerms 
+    const presets = window.RBAC_ROLE_PRESETS || {};
+    const isAdminRole = (r) => {
+        let k = String(r || '').trim().toLowerCase();
+        return k === 'all' || k === 'admin';
     };
-
-    if (pass) {
-        userPayload.password = pass;
-    }
+    const isStudentRole = (r) => {
+        if (isAdminRole(r)) return false;
+        let k = String(r || '').trim().toLowerCase();
+        return k === 'k12' || k === 'medical' || presets[r]?.groupType === 'student';
+    };
+    const getPreset = (r) => (r === 'all' && !presets.all && presets.admin)
+        ? presets.admin
+        : (presets[r] || presets.k12 || { permissions: {} });
 
     let originalHtml = btn.innerHTML;
-    btn.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span> Đang lưu...`; 
+    btn.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span> Đang lưu...`;
+    btn.disabled = true;
     btn.classList.add('disabled');
 
     try {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-        const { error } = await clientDb.from('users').upsert([userPayload], { onConflict: 'student_id' });
-        
-        if (error) throw error;
-        
-        // 🎯 1. TRẢ LẠI TRẠNG THÁI NÚT NGAY LẬP TỨC (Tránh bị kẹt chữ Đang lưu)
-        btn.innerHTML = originalHtml; 
-        btn.classList.remove('disabled');
 
-        window.show_toast("✅ Lưu phân quyền thành công!"); 
-        
-        // 🎯 2. ĐÓNG MODAL VÀ DỌN SẠCH LỚP PHỦ BOOTSTRAP BACKDROP
-        let modalEl = document.getElementById('user_modal');
-        if (modalEl) modalEl.remove(); 
-        
+        if (isEdit) {
+            const { data: exRow, error: exErr } = await clientDb
+                .from('users')
+                .select('role, permissions, assigned_subjects, rbac_config')
+                .eq('student_id', studentId)
+                .maybeSingle();
+            if (exErr) throw exErr;
+            if (!exRow) throw new Error(`Không tìm thấy tài khoản "${studentId}"!`);
+
+            let updatePayload = {
+                full_name: fullName,
+                class_code: classCode,
+                role: userRole
+            };
+            if (pass) updatePayload.password = pass;
+
+            let oldRole = String(exRow.role || '').trim().toLowerCase();
+            let newRole = String(userRole || '').trim().toLowerCase();
+
+            // Chỉ động tới permissions / rbac_config khi thực sự đổi Role
+            if (oldRole !== newRole) {
+                let exCfg = (exRow.rbac_config && typeof exRow.rbac_config === 'object') ? { ...exRow.rbac_config } : {};
+                let presetPerms = { ...(getPreset(userRole).permissions || {}) };
+                if (isAdminRole(userRole)) {
+                    updatePayload.permissions = 'all';
+                    updatePayload.assigned_subjects = ['ALL'];
+                    updatePayload.rbac_config = {
+                        ...exCfg,
+                        role: userRole,
+                        assigned_subjects: ['ALL'],
+                        permissions: presetPerms,
+                        updated_at: new Date().toISOString()
+                    };
+                } else if (isStudentRole(userRole)) {
+                    let cleanStuPerm = (typeof window.sanitize_student_view_perms === 'function')
+                        ? window.sanitize_student_view_perms(String(exRow.permissions || ''))
+                        : '';
+                    updatePayload.permissions = cleanStuPerm;
+                    updatePayload.assigned_subjects = [];
+                    updatePayload.rbac_config = {
+                        ...exCfg,
+                        role: userRole,
+                        assigned_subjects: [],
+                        assigned_classes: [],
+                        class_subject_matrix: {},
+                        overrides: {},
+                        permissions: presetPerms,
+                        updated_at: new Date().toISOString()
+                    };
+                } else {
+                    let legacyStaffPerm = (typeof window.compute_legacy_perm_string === 'function')
+                        ? window.compute_legacy_perm_string(userRole, presetPerms)
+                        : '';
+                    updatePayload.permissions = legacyStaffPerm;
+                    updatePayload.rbac_config = {
+                        ...exCfg,
+                        role: userRole,
+                        overrides: {},
+                        permissions: presetPerms,
+                        updated_at: new Date().toISOString()
+                    };
+                }
+            }
+
+            const { error } = await clientDb.from('users').update(updatePayload).eq('student_id', studentId);
+            if (error) throw error;
+        } else {
+            let isAdmNew = isAdminRole(userRole);
+            let isStuNew = isStudentRole(userRole);
+            let presetPerms = { ...(getPreset(userRole).permissions || {}) };
+            let initPerm = isAdmNew
+                ? 'all'
+                : (isStuNew ? '' : (typeof window.compute_legacy_perm_string === 'function' ? window.compute_legacy_perm_string(userRole, presetPerms) : ''));
+
+            let newPayload = {
+                student_id: studentId,
+                password: pass,
+                full_name: fullName,
+                role: userRole,
+                class_code: classCode,
+                permissions: initPerm,
+                assigned_subjects: isAdmNew ? ['ALL'] : [],
+                rbac_config: {
+                    role: userRole,
+                    status: 'active',
+                    assigned_subjects: isAdmNew ? ['ALL'] : [],
+                    assigned_classes: [],
+                    class_subject_matrix: {},
+                    overrides: {},
+                    permissions: presetPerms,
+                    updated_at: new Date().toISOString()
+                }
+            };
+
+            const { error } = await clientDb.from('users').insert([newPayload]);
+            if (error) {
+                if (error.code === '23505') {
+                    throw new Error(`Mã ID "${studentId}" đã tồn tại! Hãy mở sửa tài khoản đó thay vì tạo mới.`);
+                }
+                throw error;
+            }
+        }
+
+        // Đồng bộ cache RBAC nếu đã nạp
+        if (Array.isArray(window._rbacUsersCache)) {
+            let idx = window._rbacUsersCache.findIndex(u => u.student_id === studentId);
+            if (idx !== -1) {
+                window._rbacUsersCache[idx].full_name = fullName;
+                window._rbacUsersCache[idx].class_code = classCode;
+                window._rbacUsersCache[idx].role = userRole;
+            }
+        }
+
+        window.show_toast(isEdit ? "✅ Đã cập nhật thông tin tài khoản!" : "✅ Đã tạo tài khoản mới! Vào RBAC Studio V3 để gán quyền.");
+
+        document.getElementById('data_manager_modal')?.remove();
         document.querySelectorAll('.modal-backdrop').forEach(el => el.remove());
         document.body.classList.remove('modal-open');
         document.body.style.overflow = '';
 
-        // 🎯 3. TẢI LẠI GIAO DIỆN QUẢN LÝ NGƯỜI DÙNG
         if (typeof window.render_user_management === 'function') {
-            window.render_user_management(); 
+            window.render_user_management();
         }
-    } catch (err) { 
+    } catch (err) {
         console.error("❌ Lỗi:", err);
-        window.show_toast("❌ Lỗi: " + err.message, true); 
-        
-        btn.innerHTML = originalHtml; 
-        btn.classList.remove('disabled'); 
+        window.show_toast("❌ Lỗi: " + err.message, true);
+    } finally {
+        btn.innerHTML = originalHtml;
+        btn.disabled = false;
+        btn.classList.remove('disabled');
     }
 };
 
@@ -10033,67 +10906,431 @@ window.render_exam_management = async function() {
         window.dashboard_sync_interval = null;
     }
 
+    const escHtml = (val) => String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+    const escJsArg = (val) => String(val ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/\r/g, '')
+        .replace(/\n/g, ' ')
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+
+    const normSearch = (val) => String(val ?? '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/đ/g, 'd')
+        .trim();
+
+    const isExamOpen = (ex) => ex.status === 'MỞ' || ex.status === '🟢 MỞ (Thi ngay)';
+
+    const formatDateSafe = (dateStr) => {
+        if (!dateStr) return null;
+        const d = new Date(dateStr);
+        if (isNaN(d.getTime())) return null;
+        return d.toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit', year: 'numeric' });
+    };
+
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayStartMs = startOfToday.getTime();
+    const todayEndMs = todayStartMs + 86400000;
+    const sevenDaysAgoMs = Date.now() - 7 * 86400000;
+    const monthStartMs = new Date(startOfToday.getFullYear(), startOfToday.getMonth(), 1).getTime();
+    const thirtyDaysAgoMs = Date.now() - 30 * 86400000;
+
     try {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
         
-        const [{ data: exams, error }, { data: allUsers }] = await Promise.all([
-            clientDb.from('online_exams').select('*').order('created_at', { ascending: false }),
-            clientDb.from('users').select('student_id, full_name, class_code')
+        // Phân trang users tránh giới hạn 1.000 dòng mặc định của Supabase
+        const fetchAllUsersLite = async () => {
+            const PAGE = 1000;
+            let from = 0;
+            const rows = [];
+            while (from < 20000) {
+                const { data, error: uErr } = await clientDb
+                    .from('users')
+                    .select('student_id, full_name, class_code, role')
+                    .range(from, from + PAGE - 1);
+                if (uErr) {
+                    console.warn('Lỗi tải danh sách users:', uErr.message);
+                    break;
+                }
+                if (!data || data.length === 0) break;
+                rows.push(...data);
+                if (data.length < PAGE) break;
+                from += PAGE;
+            }
+            return rows;
+        };
+
+        // Không kéo questions_json / absent_list ở màn danh sách để nhẹ RAM & băng thông
+        const examCols = 'exam_code, exam_name, subject_key, time_limit, status, password, allowed_users, auto_open, auto_close, created_by, created_at, loai_diem, is_deleted, deleted_at, deleted_by';
+
+        const [{ data: exams, error }, allUsers, strictScope] = await Promise.all([
+            clientDb.from('online_exams').select(examCols).order('created_at', { ascending: false }),
+            fetchAllUsersLite(),
+            (typeof window.get_strict_teacher_scope === 'function')
+                ? window.get_strict_teacher_scope(true)
+                : Promise.resolve(null)
         ]);
         if (error) throw error;
 
-        // Tạo bảng tra cứu nhanh Mã SV -> Họ tên & Lớp gốc
-        const userByIdMap = {};
-        (allUsers || []).forEach(u => {
-            if (u.student_id) {
-                userByIdMap[String(u.student_id).trim().toLowerCase()] = {
-                    student_id: String(u.student_id).trim(),
-                    full_name: String(u.full_name || '').trim(),
-                    class_code: String(u.class_code || '').trim()
-                };
-            }
+        // Tạo bảng tra cứu nhanh Mã ID -> Họ tên, Lớp gốc & Vai trò
+        const userByIdMap = Object.create(null);
+        allUsers.forEach(u => {
+            if (!u.student_id) return;
+            const sid = String(u.student_id).trim();
+            userByIdMap[sid.toLowerCase()] = {
+                student_id: sid,
+                full_name: String(u.full_name || '').trim(),
+                class_code: String(u.class_code || '').trim(),
+                role: String(u.role || '').trim().toLowerCase()
+            };
         });
 
+        // Đồng bộ phạm vi lớp (Được Admin phân quyền ∪ Do giảng viên tự tạo)
+        const classScope = strictScope
+            ? { isAll: strictScope.isAdmin, list: Array.from(strictScope.managedClasses) }
+            : ((typeof window.get_user_class_scope === 'function')
+                ? window.get_user_class_scope()
+                : { isAll: ['all', 'admin', 'superadmin'].includes(String(window.current_user_role || '').trim().toLowerCase()), list: [] });
+
+        const myIdRaw = String(strictScope?.teacherId || window.current_student_id || window.current_rbac_profile?.student_id || '').trim();
+        const myIdLower = myIdRaw.toLowerCase();
+
+        // Lưu trạng thái lọc theo tài khoản (không mất tab khi gạt MỞ/ĐÓNG hoặc sửa đề)
+        if (!window._examMgmtState || window._examMgmtState.ownerKey !== myIdLower) {
+            window._examMgmtState = {
+                ownerKey: myIdLower,
+                initialized: false,
+                tab: 'all',
+                viewMode: 'flat',
+                subject: 'all',
+                creator: 'all',
+                timeRange: 'all',
+                search: '',
+                limit: 24,
+                expandedGroups: {}
+            };
+        }
+        const state = window._examMgmtState;
+
+        const rbacProf = window.current_rbac_profile || {};
+        const rawMatrix = (strictScope && Object.keys(strictScope.matrix || {}).length > 0)
+            ? strictScope.matrix
+            : (rbacProf.class_subject_matrix || (rbacProf.permissions && rbacProf.permissions._class_subject_matrix) || null);
+
+        const normMatrix = {};
+        let hasMatrix = false;
+
+        if (rawMatrix && typeof rawMatrix === 'object' && !Array.isArray(rawMatrix)) {
+            Object.keys(rawMatrix).forEach(cls => {
+                const k = String(cls || '').trim().toUpperCase();
+                const arr = Array.isArray(rawMatrix[cls]) ? rawMatrix[cls].map(s => String(s).trim()).filter(Boolean) : [];
+                if (k && arr.length > 0) {
+                    normMatrix[k] = arr;
+                    hasMatrix = true;
+                }
+            });
+        }
+
+        const createdClassesSet = strictScope ? strictScope.createdClasses : new Set();
+        const createdStudentsSet = strictScope ? strictScope.createdStudentIds : new Set();
+
+        const isExamRelatedToTeacherClasses = (ex) => {
+            if (classScope.isAll) return true;
+
+            // Giảng viên luôn thấy phòng do chính mình tạo hoặc mới COPY (kể cả khi allowed_users đang rỗng)
+            const creatorLower = String(ex.created_by || '').trim().toLowerCase();
+            if (myIdLower && creatorLower === myIdLower) return true;
+
+            const examSubj = String(ex.subject_key || '').trim();
+            const tokens = String(ex.allowed_users || '')
+                .split(',')
+                .map(s => s.trim())
+                .filter(Boolean);
+
+            if (tokens.length === 0) return false;
+
+            return tokens.some(tok => {
+                const tokUpper = tok.toUpperCase();
+                const tokLower = tok.toLowerCase();
+
+                // 1. Lớp hoặc SV do chính giảng viên tạo -> luôn hiển thị
+                if (createdClassesSet.has(tokUpper) || createdStudentsSet.has(tokLower)) return true;
+
+                // 2. Kiểm tra theo Ma trận (Lớp x Môn) nếu có cấu hình
+                if (hasMatrix) {
+                    if (tokUpper === 'ALL') {
+                        return Object.values(normMatrix).some(subjs => subjs.includes(examSubj));
+                    }
+                    if (Array.isArray(normMatrix[tokUpper]) && normMatrix[tokUpper].includes(examSubj)) {
+                        return true;
+                    }
+                    const stu = userByIdMap[tokLower];
+                    if (stu && stu.class_code) {
+                        const stuCls = stu.class_code.toUpperCase();
+                        if (createdClassesSet.has(stuCls)) return true;
+                        return Array.isArray(normMatrix[stuCls]) && normMatrix[stuCls].includes(examSubj);
+                    }
+                    return false;
+                }
+
+                // 3. Fallback theo danh sách lớp phụ trách
+                if (!classScope.list || classScope.list.length === 0) return false;
+                const hasSubjAccess = typeof window.check_subj_perm === 'function' ? window.check_subj_perm(examSubj, 'view') : true;
+                if (!hasSubjAccess) return false;
+
+                if (tokUpper === 'ALL') return true;
+                if (classScope.list.includes(tokUpper)) return true;
+
+                const stu = userByIdMap[tokLower];
+                if (stu && stu.class_code) {
+                    return classScope.list.includes(stu.class_code.toUpperCase());
+                }
+                return false;
+            });
+        };
+
+        // Lọc phòng thi theo lớp phụ trách TRƯỚC khi tách danh sách hiển thị & Thùng rác
+        const scopedExamsList = (exams || []).filter(isExamRelatedToTeacherClasses);
+        const activeExams = scopedExamsList.filter(e => e.is_deleted !== true);
+        const trashedExams = scopedExamsList
+            .filter(e => e.is_deleted === true)
+            .sort((a, b) => new Date(b.deleted_at || 0) - new Date(a.deleted_at || 0));
+        window._examTrashList = trashedExams;
+
+        // Tiền xử lý metadata mỗi phòng thi 1 lần duy nhất
+        const items = activeExams.map(ex => {
+            const isMo = isExamOpen(ex);
+            const subjKey = String(ex.subject_key || '').trim();
+            const subjectDisplayName = (window.subjectConfig && window.subjectConfig[subjKey]?.name) || subjKey || 'Chưa rõ môn';
+            const openStr = formatDateSafe(ex.auto_open) || 'Tự do';
+            const closeStr = formatDateSafe(ex.auto_close) || 'Không giới hạn';
+
+            const createdMs = ex.created_at ? new Date(ex.created_at).getTime() : 0;
+            const autoOpenMs = ex.auto_open ? new Date(ex.auto_open).getTime() : 0;
+            const refMs = (!isNaN(createdMs) && createdMs > 0) ? createdMs : (!isNaN(autoOpenMs) ? autoOpenMs : 0);
+            const isToday = (
+                (!isNaN(createdMs) && createdMs >= todayStartMs && createdMs < todayEndMs) ||
+                (!isNaN(autoOpenMs) && autoOpenMs >= todayStartMs && autoOpenMs < todayEndMs)
+            );
+
+            // Người tạo thật từ cột created_by (không giả định trống là Admin)
+            const creatorRaw = String(ex.created_by || '').trim();
+            const creatorKey = creatorRaw ? creatorRaw.toLowerCase() : '__unassigned__';
+            const creatorInfo = creatorRaw ? userByIdMap[creatorKey] : null;
+            const isUnassigned = !creatorRaw;
+            const isAdminCreator = !isUnassigned && Boolean(creatorInfo && ['admin', 'superadmin', 'all'].includes(creatorInfo.role));
+            const isMine = Boolean(myIdLower && creatorKey === myIdLower);
+
+            const creatorFullLabel = isUnassigned
+                ? 'Chưa gán người tạo'
+                : (creatorInfo
+                    ? (creatorInfo.full_name && creatorInfo.full_name.toLowerCase() !== creatorInfo.student_id.toLowerCase()
+                        ? `${isAdminCreator ? 'Admin' : 'GV'}: ${creatorInfo.full_name} (${creatorInfo.student_id})`
+                        : `${isAdminCreator ? 'Admin' : 'GV'}: ${creatorInfo.student_id}`)
+                    : `GV: ${creatorRaw}`);
+
+            const creatorShortLabel = isUnassigned
+                ? 'Chưa gán'
+                : (isAdminCreator
+                    ? (creatorInfo.student_id.toLowerCase() === 'admin' ? 'Admin' : (creatorInfo.full_name || creatorInfo.student_id))
+                    : (creatorInfo?.full_name || creatorRaw));
+
+            const creatorGroupTitle = isUnassigned
+                ? 'Chưa gán người tạo'
+                : (creatorInfo
+                    ? (creatorInfo.full_name && creatorInfo.full_name.toLowerCase() !== creatorInfo.student_id.toLowerCase()
+                        ? `${creatorInfo.full_name} (${creatorInfo.student_id})`
+                        : creatorInfo.student_id)
+                    : creatorRaw);
+
+            // Tách mã lớp & SV thi bổ sung
+            const allowedTokens = String(ex.allowed_users || '').split(',').map(s => s.trim()).filter(Boolean);
+            const classTokens = [];
+            const extraStudents = [];
+            allowedTokens.forEach(tok => {
+                const matchedStu = userByIdMap[tok.toLowerCase()];
+                if (matchedStu) extraStudents.push(matchedStu);
+                else classTokens.push(tok.toUpperCase());
+            });
+
+            const extraSearchTokens = extraStudents.map(s => `${s.full_name} ${s.student_id} ${s.class_code}`).join(' ');
+            const rawSearch = [
+                ex.exam_name,
+                ex.exam_code,
+                subjectDisplayName,
+                ex.allowed_users || 'tất cả',
+                extraSearchTokens,
+                openStr,
+                closeStr,
+                ex.time_limit ? `${ex.time_limit} phút ${ex.time_limit}p` : 'không giới hạn',
+                isMo ? 'đang mở mở' : 'đã khóa khóa đóng',
+                ex.password ? `mật khẩu ${ex.password}` : 'tắt không mật khẩu',
+                creatorRaw,
+                creatorShortLabel,
+                creatorGroupTitle,
+                isAdminCreator ? 'admin' : (isUnassigned ? 'chưa gán' : 'gv giảng viên')
+            ].filter(Boolean).join(' ').toLowerCase();
+
+            return {
+                ex,
+                isMo,
+                subjKey: subjKey || '__none__',
+                subjectDisplayName,
+                openStr,
+                closeStr,
+                refMs,
+                isToday,
+                creatorRaw,
+                creatorKey,
+                isUnassigned,
+                isAdminCreator,
+                isMine,
+                creatorFullLabel,
+                creatorShortLabel,
+                creatorGroupTitle,
+                allowedTokens,
+                classTokens,
+                extraStudents,
+                haystack: `${rawSearch} ${normSearch(rawSearch)}`
+            };
+        });
+
+        const counts = {
+            open: items.filter(i => i.isMo).length,
+            closed: items.filter(i => !i.isMo).length,
+            today: items.filter(i => i.isToday).length,
+            mine: items.filter(i => i.isMine).length,
+            all: items.length
+        };
+
+        if (!state.initialized) {
+            state.initialized = true;
+            state.tab = 'all';
+        }
+
+        const subjMap = new Map();
+        const creatorMap = new Map();
+        items.forEach(it => {
+            if (!subjMap.has(it.subjKey)) {
+                subjMap.set(it.subjKey, { key: it.subjKey, label: it.subjectDisplayName, count: 0 });
+            }
+            subjMap.get(it.subjKey).count++;
+
+            if (!creatorMap.has(it.creatorKey)) {
+                creatorMap.set(it.creatorKey, {
+                    key: it.creatorKey,
+                    label: it.creatorGroupTitle,
+                    isAdmin: it.isAdminCreator,
+                    isUnassigned: it.isUnassigned,
+                    count: 0,
+                    openCount: 0
+                });
+            }
+            const cg = creatorMap.get(it.creatorKey);
+            cg.count++;
+            if (it.isMo) cg.openCount++;
+        });
+
+        const subjectOptions = Array.from(subjMap.values()).sort((a, b) => a.label.localeCompare(b.label, 'vi'));
+        const creatorOptions = Array.from(creatorMap.values()).sort((a, b) => {
+            if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+            if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+            if (b.openCount !== a.openCount) return b.openCount - a.openCount;
+            if (b.count !== a.count) return b.count - a.count;
+            return a.label.localeCompare(b.label, 'vi');
+        });
+
+        if (state.subject !== 'all' && !subjMap.has(state.subject)) state.subject = 'all';
+        if (state.creator !== 'all' && !creatorMap.has(state.creator)) state.creator = 'all';
+        const showCreatorControls = classScope.isAll || creatorOptions.length > 1;
+        if (!showCreatorControls && state.viewMode === 'creator') state.viewMode = 'flat';
+
         // 🌟 Lấy thông tin Quà và Rank Mini
-        let invKey = 'mcq_inventory_' + (window.current_student_id || 'guest');
-        let inventoryCount = parseInt(localStorage.getItem(invKey)) || 0;
-        let rankMiniHtml = typeof window.get_user_rank_html === 'function' ? window.get_user_rank_html(true) : '👑';
-        let studentNameDisplay = window.current_student_name || window.current_student_id || "Admin";
+        const invKey = 'mcq_inventory_' + (window.current_student_id || 'guest');
+        const inventoryCount = parseInt(localStorage.getItem(invKey)) || 0;
+        const rankMiniHtml = typeof window.get_user_rank_html === 'function' ? window.get_user_rank_html(true) : '👑';
+        const studentNameDisplay = escHtml(window.current_student_name || window.current_student_id || 'Admin');
 
-        // 🌟 BẮT ĐẦU DỰNG GIAO DIỆN (HEADER + DANH SÁCH)
-        let html = `
+        // 🌟 BẮT ĐẦU DỰNG GIAO DIỆN 3 TẦNG (HEADER + TABS/LỌC + VÙNG KẾT QUẢ)
+        const shellHtml = `
         <style>
-            .premium-exam-card { transition: 0.3s; box-shadow: 0 4px 20px rgba(0,0,0,0.15); overflow: hidden; background: #121416; border-radius: 16px; border: 1px solid #2b3035 !important; }
-            .premium-exam-card:hover { border-color: #0ea5e9 !important; box-shadow: 0 8px 25px rgba(14, 165, 233, 0.2); transform: translateY(-4px); background: #1e293b; }
-            
-            .exam-search-bar { background: #1a1d20; border: 1px solid #2b3035; border-radius: 12px; color: #fff; padding: 10px 15px 10px 35px; font-size: 0.85rem; transition: 0.2s; height: 48px; }
-            .exam-search-bar:focus { border-color: #10b981; outline: none; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15); }
+            .premium-exam-card { transition: 0.2s; box-shadow: 0 4px 20px rgba(0,0,0,0.15); overflow: hidden; background: #121416; border-radius: 16px; border: 1px solid #2b3035 !important; }
+            .premium-exam-card:hover { border-color: #0ea5e9 !important; box-shadow: 0 8px 25px rgba(14, 165, 233, 0.16); transform: translateY(-2px); background: #18212c; }
 
-            /* ÉP FULL MÀN HÌNH & GỌT VIỀN THẺ TRÊN MOBILE (0.5PX) */
+            .exam-search-bar { background: #1a1d20; border: 1px solid #2b3035; border-radius: 12px; color: #fff; padding: 10px 15px 10px 35px; font-size: 0.85rem; transition: 0.2s; height: 44px; color-scheme: dark; }
+            .exam-search-bar:focus { border-color: #10b981; outline: none; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15); }
+            .exam-controls-bar { display: flex; flex-direction: column; gap: 8px; width: 100%; max-width: 100%; min-width: 0; }
+            .exam-filters-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+            .exam-filter-select {
+                width: 100% !important; min-width: 0 !important; max-width: 100% !important;
+                background-color: #1a1d20;
+                background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%2394a3b8' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+                background-repeat: no-repeat; background-position: right 0.55rem center; background-size: 12px 12px;
+                border: 1px solid #2b3035; border-radius: 10px; color: #e2e8f0;
+                font-size: 0.78rem; height: 38px; padding: 0 26px 0 10px;
+                color-scheme: dark; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+            }
+            .exam-filter-select:focus { border-color: #0ea5e9; box-shadow: none; outline: none; background-color: #1a1d20; color: #fff; }
+            /* Số ô lọc lẻ (vd 3 ô: Môn, Người tạo, Mọi lúc) -> ô cuối trải kín 2 cột cho cân đối */
+            .exam-filters-grid > .exam-filter-select:last-child:nth-child(odd) { grid-column: 1 / -1; }
+
+            @media (min-width: 768px) {
+                .exam-filters-grid { display: flex; flex-wrap: nowrap; align-items: center; }
+                .exam-filters-grid > .exam-filter-select { flex: 1 1 0; width: auto !important; max-width: 240px !important; }
+                .exam-filters-grid > .exam-filter-select:last-child:nth-child(odd) { grid-column: auto; }
+            }
+            @media (min-width: 992px) {
+                .exam-controls-bar { flex-direction: row; align-items: center; justify-content: space-between; }
+                .exam-filters-grid { flex: 1 1 auto; }
+            }
+
+            .exam-tabs-strip { display: flex; gap: 6px; overflow-x: auto; white-space: nowrap; -webkit-overflow-scrolling: touch; touch-action: pan-x; scrollbar-width: none; padding: 2px 0; max-width: 100%; }
+            .exam-tabs-strip::-webkit-scrollbar { display: none; }
+            .exam-tab-pill { flex: 0 0 auto; border-radius: 999px; font-size: 0.75rem; font-weight: 700; padding: 6px 12px; border: 1px solid #2b3035; background: #1a1d20; color: #94a3b8; transition: 0.15s; -webkit-tap-highlight-color: transparent; }
+            .exam-tab-pill.active { background: rgba(14, 165, 233, 0.14); border-color: rgba(14, 165, 233, 0.6); color: #38bdf8; }
+            .exam-tab-pill.tab-open.active { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.6); color: #34d399; }
+
+            .exam-view-strip { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; touch-action: pan-x; scrollbar-width: none; flex-shrink: 0; }
+            .exam-view-strip::-webkit-scrollbar { display: none; }
+            .exam-view-seg { display: inline-flex; flex-wrap: nowrap; background: #1a1d20; border: 1px solid #2b3035; border-radius: 10px; padding: 2px; height: 38px; width: max-content; }
+            .exam-view-seg button { border: 0; background: transparent; color: #94a3b8; font-size: 0.73rem; font-weight: 700; border-radius: 8px; padding: 0 10px; white-space: nowrap; transition: 0.15s; flex-shrink: 0; }
+            .exam-view-seg button.active { background: #0ea5e9; color: #09131c; }
+
+            .exam-group-card { background: #161a1e; border: 1px solid #2b3035; border-radius: 14px; overflow: hidden; margin-bottom: 10px; }
+            .exam-group-hdr { width: 100%; border: 0; background: transparent; color: #fff; padding: 12px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+            .exam-group-hdr:hover { background: rgba(255,255,255,0.03); }
+            .exam-group-body { padding: 8px; border-top: 1px solid #24292e; background: rgba(0,0,0,0.16); }
+
             @media (max-width: 767.98px) {
                 #dash_subject_cards_container { padding: 0 !important; }
                 #dash_subject_cards_container .row { margin: 0 !important; }
                 .exam-col-mobile { padding-left: 0.5px !important; padding-right: 0.5px !important; padding-bottom: 2px !important; }
-                .premium-exam-card { 
-                    border-radius: 0 !important; 
-                    border-left: none !important; 
-                    border-right: none !important; 
-                    box-shadow: none !important;
-                    border-top: 1px solid rgba(255,255,255,0.05) !important;
-                    border-bottom: 1px solid rgba(255,255,255,0.05) !important;
-                }
+                .premium-exam-card { border-radius: 0 !important; border-left: none !important; border-right: none !important; box-shadow: none !important; border-top: 1px solid rgba(255,255,255,0.05) !important; border-bottom: 1px solid rgba(255,255,255,0.05) !important; }
+                .exam-group-card { border-radius: 0 !important; border-left: none !important; border-right: none !important; margin-bottom: 4px; }
+                .exam-group-body { padding: 4px 0 0 0; }
             }
-            
+
             .exam-status-bar { height: 5px; width: 100%; transition: 0.3s; }
             .status-bar-open { background: #10b981; box-shadow: 0 0 10px rgba(16, 185, 129, 0.5); }
             .status-bar-closed { background: #ef4444; box-shadow: 0 0 10px rgba(239, 68, 68, 0.5); }
-            
-            .info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin-top: 12px; }
-            .info-item { padding: 8px 10px; border-radius: 8px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); }
+
+            .info-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+            .info-item { padding: 8px 10px; border-radius: 8px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); min-width: 0; }
             .info-label { font-size: 0.65rem; font-weight: 700; letter-spacing: 0.5px; margin-bottom: 2px; }
-            .info-value { font-size: 0.85rem; font-weight: 600; }
-            
-            /* CSS CHUẨN NÚT GẠT iOS (TOGGLE SWITCH) */
+            .info-value { font-size: 0.82rem; font-weight: 600; }
+
             .ios-switch { position: relative; display: inline-block; width: 44px; height: 24px; margin: 0; }
             .ios-switch input { opacity: 0; width: 0; height: 0; }
             .ios-slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; transition: .3s; border-radius: 34px; background-color: rgba(255,255,255,0.1); }
@@ -10101,21 +11338,23 @@ window.render_exam_management = async function() {
             .ios-switch input:checked + .ios-slider { background-color: #10b981; border-color: #10b981 !important; }
             .ios-switch input:not(:checked) + .ios-slider { background-color: #ef4444; border-color: #ef4444 !important; }
             .ios-switch input:checked + .ios-slider:before { transform: translateX(20px); }
+
+            .exam-creator-pill { display: inline-flex; align-items: center; gap: 4px; max-width: 175px; padding: 2px 7px; border-radius: 6px; font-size: 0.7rem; font-weight: 700; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         </style>
 
-        <div class="row w-100 m-0 g-3">
-            <!-- HEADER TÀNG HÌNH CHUẨN 1 NỀN -->
-            <div class="col-12 px-0 animate__animated animate__fadeIn sticky-top z-3 mb-0 mb-md-3" style="top: 0;">
-                <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark" style="margin-left: -0.5px; margin-right: -0.5px;">
+        <div class="row w-100 m-0 g-2">
+            <!-- CHỈ GIỮ HEADER MỎNG STICKY TRÊN CÙNG -->
+            <div class="col-12 px-0 sticky-top z-3" style="top: 0;">
+                <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark">
                     <button class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 shadow-none bg-transparent border-0" onclick="window.render_admin_hub()">
                         <i class="bi bi-chevron-left fs-4"></i><span class="d-none d-md-inline ms-1">Thoát</span>
                     </button>
-                    <h6 class="text-white fw-bold mb-0 text-center flex-grow-1 text-truncate px-2 text-uppercase" style="font-size: 1.1rem; letter-spacing: 0.5px;">
+                    <h6 class="text-white fw-bold mb-0 text-center flex-grow-1 text-truncate px-2 text-uppercase" style="font-size: 1.05rem; letter-spacing: 0.5px;">
                         PHÒNG THI ONLINE
+                        ${!classScope.isAll ? `<span class="badge bg-success bg-opacity-25 text-success border border-success border-opacity-50 ms-2" style="font-size: 0.65rem; vertical-align: middle;">Phụ trách ${classScope.list.length} lớp</span>` : ''}
                     </h6>
                     <div class="d-flex align-items-center gap-2 flex-shrink-0">
                         <span class="text-white-50 d-none d-sm-block fw-bold ms-2" style="font-size: 0.75rem;">${studentNameDisplay}</span>
-                        <!-- Ô Quà không nền, không viền -->
                         <div class="d-flex align-items-center gap-1 stat-card-hover ms-1" title="Túi Đồ" style="cursor: pointer;" onclick="window.toggle_inventory_popover(event)">
                             <span style="font-size: 1.1rem;">🎁</span>
                             <span class="text-warning fw-bold" style="font-size: 0.85rem;" id="dashboard_inventory_count">${inventoryCount}</span>
@@ -10123,225 +11362,446 @@ window.render_exam_management = async function() {
                         <div style="transform: scale(0.85);">${rankMiniHtml}</div>
                     </div>
                 </div>
-                
-                <!-- THANH TÌM KIẾM VÀ CÔNG CỤ -->
-                <div class="w-100 p-2 mt-2 d-flex flex-column flex-sm-row gap-2 justify-content-between align-items-center" style="background: transparent;">
-                    <div class="position-relative w-100 flex-grow-1">
-                        <i class="bi bi-search position-absolute top-50 translate-middle-y text-white-50" style="left: 12px; font-size: 0.9rem;"></i>
-                        <input type="text" id="exam_search_bar" class="form-control exam-search-bar w-100 shadow-sm" placeholder="Tìm tên phòng, mã đề, lớp, tên/mã SV thi bổ sung, thời lượng, hiệu lực..." oninput="window.filter_exam_list(this.value)" autocomplete="off">
+            </div>
+
+            <!-- KHU VỰC TÌM KIẾM, TAB & BỘ LỌC -->
+            <div class="col-12 px-2 px-md-3 pt-2">
+                <div class="d-flex flex-column flex-sm-row gap-2 align-items-stretch align-items-sm-center">
+                    <div class="position-relative flex-grow-1">
+                        <i class="bi bi-search position-absolute top-50 translate-middle-y text-white-50" style="left: 12px; font-size: 0.85rem;"></i>
+                        <input type="text" id="exam_search_bar" class="form-control exam-search-bar w-100" value="${escHtml(state.search)}" placeholder="Tìm tên phòng, mã đề, lớp, SV thi bù, GV tạo..." oninput="window.filter_exam_list(this.value)" autocomplete="off">
                     </div>
-                    <div class="d-flex gap-2 w-100 w-sm-auto flex-shrink-0">
-                        <button class="btn btn-info fw-bold shadow-sm text-dark flex-grow-1 flex-sm-grow-0 d-flex justify-content-center align-items-center" style="border-radius: 12px; height: 48px; padding: 0 20px;" onclick="window.open_exam_modal()">
-                        <i class="bi bi-plus-circle-fill me-2 fs-5"></i> <span class="d-inline">TẠO PHÒNG MỚI</span>
+                    <div class="d-flex align-items-center gap-2 flex-shrink-0">
+                        <button class="btn btn-info fw-bold shadow-sm text-dark flex-grow-1 flex-sm-grow-0 d-flex justify-content-center align-items-center" style="border-radius: 12px; height: 44px; padding: 0 18px;" onclick="window.open_exam_modal()">
+                            <i class="bi bi-plus-circle-fill me-2 fs-5"></i><span>TẠO PHÒNG MỚI</span>
+                        </button>
+                        <button class="btn rounded-circle d-inline-flex align-items-center justify-content-center position-relative flex-shrink-0"
+                                style="width: 44px; height: 44px; background: transparent; border: 1px solid rgba(255,255,255,0.45); color: #fff; box-shadow: 0 2px 10px rgba(0,0,0,0.45);"
+                                onclick="window.open_exam_trash_modal()"
+                                title="Thùng rác phòng thi (${trashedExams.length})">
+                            <i class="bi bi-trash3 fs-5"></i>
+                            <span id="exam_trash_badge_count"
+                                  class="position-absolute badge rounded-pill ${trashedExams.length > 0 ? 'bg-danger' : 'bg-secondary'}"
+                                  style="top: -4px; right: -4px; font-size: 0.65rem; border: 1px solid rgba(255,255,255,0.35);">
+                                ${trashedExams.length}
+                            </span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- TẦNG 1: TAB NHANH 1 DÒNG (Tất cả lên đầu) -->
+                <div class="exam-tabs-strip mt-2" id="exam_quick_tabs">
+                    <button type="button" class="exam-tab-pill ${state.tab === 'all' ? 'active' : ''}" data-tab="all" onclick="window._examMgmtSetTab('all')">Tất cả (${counts.all})</button>
+                    <button type="button" class="exam-tab-pill tab-open ${state.tab === 'open' ? 'active' : ''}" data-tab="open" onclick="window._examMgmtSetTab('open')">🟢 Đang mở (${counts.open})</button>
+                    <button type="button" class="exam-tab-pill ${state.tab === 'closed' ? 'active' : ''}" data-tab="closed" onclick="window._examMgmtSetTab('closed')">🔴 Đã khóa (${counts.closed})</button>
+                    <button type="button" class="exam-tab-pill ${state.tab === 'today' ? 'active' : ''}" data-tab="today" onclick="window._examMgmtSetTab('today')">📅 Hôm nay (${counts.today})</button>
+                    <button type="button" class="exam-tab-pill ${state.tab === 'mine' ? 'active' : ''}" data-tab="mine" onclick="window._examMgmtSetTab('mine')">👤 Của tôi (${counts.mine})</button>
+                </div>
+
+                <!-- TẦNG 2: BỘ LỌC (LƯỚI GỌN MOBILE) & CHẾ ĐỘ XEM (CUỘN NGANG) -->
+                <div class="exam-controls-bar mt-2">
+                    <div class="exam-filters-grid">
+                        <select id="exam_filter_subject" class="form-select exam-filter-select" onchange="window._examMgmtSetFilter('subject', this.value)">
+                            <option value="all">Tất cả môn (${subjectOptions.length})</option>
+                            ${subjectOptions.map(s => `<option value="${escHtml(s.key)}" ${state.subject === s.key ? 'selected' : ''}>${escHtml(s.label)} (${s.count})</option>`).join('')}
+                        </select>
+                        ${showCreatorControls ? `
+                        <select id="exam_filter_creator" class="form-select exam-filter-select" onchange="window._examMgmtSetFilter('creator', this.value)">
+                            <option value="all">Tất cả người tạo (${creatorOptions.length})</option>
+                            ${creatorOptions.map(c => `<option value="${escHtml(c.key)}" ${state.creator === c.key ? 'selected' : ''}>${c.isAdmin ? '🛡️ ' : (c.isUnassigned ? '❔ ' : '👤 ')}${escHtml(c.label)} (${c.count})</option>`).join('')}
+                        </select>` : ''}
+                        <select id="exam_filter_time" class="form-select exam-filter-select" onchange="window._examMgmtSetFilter('timeRange', this.value)">
+                            <option value="all" ${state.timeRange === 'all' ? 'selected' : ''}>Mọi lúc</option>
+                            <option value="today" ${state.timeRange === 'today' ? 'selected' : ''}>Hôm nay</option>
+                            <option value="7d" ${state.timeRange === '7d' ? 'selected' : ''}>7 ngày qua</option>
+                            <option value="month" ${state.timeRange === 'month' ? 'selected' : ''}>Tháng này</option>
+                            <option value="older" ${state.timeRange === 'older' ? 'selected' : ''}>Cũ hơn 30 ngày</option>
+                        </select>
+                    </div>
+                    <div class="exam-view-strip">
+                        <div class="exam-view-seg" id="exam_view_seg">
+                            <button type="button" class="${state.viewMode === 'flat' ? 'active' : ''}" data-mode="flat" onclick="window._examMgmtSetView('flat')">Phẳng</button>
+                            ${showCreatorControls ? `<button type="button" class="${state.viewMode === 'creator' ? 'active' : ''}" data-mode="creator" onclick="window._examMgmtSetView('creator')">Theo GV</button>` : ''}
+                            <button type="button" class="${state.viewMode === 'subject' ? 'active' : ''}" data-mode="subject" onclick="window._examMgmtSetView('subject')">Theo Môn</button>
+                            <button type="button" class="${state.viewMode === 'class' ? 'active' : ''}" data-mode="class" onclick="window._examMgmtSetView('class')">Theo Lớp</button>
+                            <button type="button" class="${state.viewMode === 'duration' ? 'active' : ''}" data-mode="duration" onclick="window._examMgmtSetView('duration')">Thời lượng</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="d-flex justify-content-between align-items-center mt-2 px-1" id="exam_result_meta" style="font-size: 0.72rem; color: #94a3b8;"></div>
+            </div>
+
+            <!-- TẦNG 3: VÙNG HIỂN THỊ KẾT QUẢ -->
+            <div class="col-12 px-0 px-md-3 pb-4" id="exam_results_mount"></div>
+        </div>`;
+
+        container.innerHTML = shellHtml;
+
+        const renderCardHtml = (it) => {
+            const ex = it.ex;
+            const topBarClass = it.isMo ? 'status-bar-open' : 'status-bar-closed';
+            const safeExStr = encodeURIComponent(JSON.stringify({
+                code: ex.exam_code,
+                name: ex.exam_name,
+                time: ex.time_limit,
+                status: ex.status,
+                pass: ex.password,
+                users: ex.allowed_users,
+                auto_open: ex.auto_open,
+                auto_close: ex.auto_close
+            })).replace(/'/g, '%27');
+
+            let targetDisplayHtml = '';
+            let targetTitleText = '';
+            if (it.allowedTokens.length === 0) {
+                targetDisplayHtml = `<i class="bi bi-people-fill text-info me-1"></i> Chưa gán lớp`;
+                targetTitleText = 'Chưa gán lớp';
+            } else {
+                const mainPart = it.classTokens.length > 0
+                    ? `<div class="text-truncate"><i class="bi bi-people-fill text-info me-1"></i> ${escHtml(it.classTokens.join(', '))}</div>`
+                    : '';
+                const extraLinesHtml = it.extraStudents.map(s =>
+                    `<div class="text-warning fw-normal text-truncate" style="font-size: 0.7rem; line-height: 1.35; margin-top: 2px;">+ <span class="font-monospace">${escHtml(s.student_id)}</span> - ${escHtml(s.full_name)}</div>`
+                ).join('');
+                targetDisplayHtml = `${mainPart}${extraLinesHtml}`;
+                targetTitleText = [
+                    it.classTokens.length > 0 ? `Lớp: ${it.classTokens.join(', ')}` : '',
+                    it.extraStudents.length > 0 ? `SV bổ sung: ${it.extraStudents.map(s => `${s.full_name} (${s.student_id})`).join(', ')}` : ''
+                ].filter(Boolean).join(' | ');
+            }
+
+            const creatorPillStyle = it.isUnassigned
+                ? 'background: rgba(148,163,184,0.1); border: 1px solid rgba(148,163,184,0.35); color: #cbd5e1;'
+                : (it.isAdminCreator
+                    ? 'background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.4); color: #fbbf24;'
+                    : 'background: rgba(14,165,233,0.1); border: 1px solid rgba(14,165,233,0.4); color: #38bdf8;');
+            const creatorIcon = it.isUnassigned
+                ? 'bi-question-circle'
+                : (it.isAdminCreator ? 'bi-shield-check' : 'bi-person-badge-fill');
+
+            return `
+            <div class="col-12 col-lg-6 exam-col-mobile">
+                <div class="premium-exam-card d-flex flex-column h-100 text-white">
+                    <div class="exam-status-bar ${topBarClass}"></div>
+                    <div class="p-3 d-flex flex-column flex-grow-1">
+                        <div class="d-flex justify-content-between align-items-start mb-1">
+                            <div class="pe-2" style="min-width: 0;">
+                                <h5 class="fw-bold text-white mb-2" style="font-size: 1.05rem; line-height: 1.35;">${escHtml(ex.exam_name)}</h5>
+                                <div class="d-flex align-items-center gap-2 flex-wrap">
+                                    <span class="badge font-monospace text-warning px-2 py-1" style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.3); font-size: 0.7rem;">${escHtml(ex.exam_code)}</span>
+                                    <span class="text-info fw-bold text-truncate" style="font-size: 0.74rem; max-width: 190px;"><i class="bi bi-journal-bookmark-fill me-1"></i>${escHtml(it.subjectDisplayName)}</span>
+                                    <span class="exam-creator-pill" style="${creatorPillStyle}" title="${escHtml(it.creatorFullLabel)}">
+                                        <i class="bi ${creatorIcon} flex-shrink-0"></i><span class="text-truncate">${escHtml(it.creatorShortLabel)}</span>
+                                    </span>
+                                </div>
+                            </div>
+                            <div class="d-flex flex-column align-items-end flex-shrink-0 pt-1">
+                                <label class="ios-switch mb-1" title="Bật/Tắt phòng thi">
+                                    <input type="checkbox" ${it.isMo ? 'checked' : ''} onchange="window.toggle_exam_status('${escJsArg(ex.exam_code)}', this.checked ? 'MỞ' : 'ĐÓNG')">
+                                    <span class="ios-slider"></span>
+                                </label>
+                                ${it.isMo
+                                    ? `<span class="text-success fw-bold mt-1" style="font-size: 0.65rem; letter-spacing: 0.5px;">ĐANG MỞ</span>`
+                                    : `<span class="text-danger fw-bold mt-1" style="font-size: 0.65rem; letter-spacing: 0.5px;">ĐÃ KHÓA</span>`}
+                            </div>
+                        </div>
+
+                        <div class="info-grid">
+                            <div class="info-item">
+                                <div class="info-label text-white-50">THỜI LƯỢNG</div>
+                                <div class="info-value"><i class="bi bi-clock-history text-warning me-1"></i> ${escHtml(ex.time_limit)} phút</div>
+                            </div>
+                            <div class="info-item">
+                                <div class="info-label text-white-50">ĐỐI TƯỢNG</div>
+                                <div class="info-value" title="${escHtml(targetTitleText)}">${targetDisplayHtml}</div>
+                            </div>
+                            <div class="info-item">
+                                <div class="info-label text-white-50">HIỆU LỰC</div>
+                                <div class="info-value" style="font-size: 0.7rem;"><span class="text-success">${escHtml(it.openStr)}</span><br><span class="text-danger">${escHtml(it.closeStr)}</span></div>
+                            </div>
+                            <div class="info-item">
+                                <div class="info-label text-white-50">MẬT KHẨU</div>
+                                <div class="info-value text-truncate">${ex.password ? `<span class="text-danger"><i class="bi bi-key-fill"></i> ${escHtml(ex.password)}</span>` : `<span class="text-white-50">Tắt</span>`}</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="p-0 border-top d-flex flex-nowrap w-100 bg-transparent mt-auto" style="border-color: rgba(255,255,255,0.05) !important;">
+                        <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-primary bg-transparent border-0 border-end border-secondary" style="border-radius: 0; border-color: rgba(255,255,255,0.05) !important;" onclick="window.open_roll_call_modal('${escJsArg(ex.exam_code)}')" title="Điểm danh">
+                            <i class="bi bi-clipboard-check fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">ĐIỂM DANH</span>
+                        </button>
+                        <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-info bg-transparent border-0 border-end border-secondary" style="border-radius: 0; border-color: rgba(255,255,255,0.05) !important;" onclick="window.open_student_control_modal('${escJsArg(ex.exam_code)}')" title="Giám sát phòng thi">
+                            <i class="bi bi-person-video3 fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">GIÁM SÁT</span>
+                        </button>
+                        <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center bg-transparent border-0 border-end border-secondary" style="border-radius: 0; color: #38bdf8; border-color: rgba(255,255,255,0.05) !important;" onclick="window.export_exam_to_word('${escJsArg(ex.exam_code)}')" title="Xuất đề thi ra file Word (.doc) để in giấy">
+                            <i class="bi bi-file-earmark-word-fill fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">XUẤT WORD</span>
+                        </button>
+                        <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-success bg-transparent border-0 border-end border-secondary" style="border-radius: 0; border-color: rgba(255,255,255,0.05) !important;" onclick="window.duplicate_exam('${escJsArg(ex.exam_code)}')" title="Nhân bản đề">
+                            <i class="bi bi-files fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">COPY</span>
+                        </button>
+                        <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-warning bg-transparent border-0 border-end border-secondary" style="border-radius: 0; border-color: rgba(255,255,255,0.05) !important;" onclick="window.open_edit_exam_modal('${safeExStr}')" title="Sửa đề thi">
+                            <i class="bi bi-pencil-square fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">SỬA ĐỀ</span>
+                        </button>
+                        <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-danger bg-transparent border-0" style="border-radius: 0;" onclick="window.delete_online_exam('${escJsArg(ex.exam_code)}', '${escJsArg(ex.exam_name)}')" title="Xóa đề thi">
+                            <i class="bi bi-trash3 fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">XÓA ĐỀ</span>
                         </button>
                     </div>
                 </div>
             </div>`;
+        };
 
-        if (!exams || exams.length === 0) { 
-            html += `<div class="col-12 text-center p-5 mt-4"><i class="bi bi-inbox text-white-50" style="font-size: 4rem;"></i><div class="text-white-50 mt-3 fw-bold fs-5">Chưa có phòng thi nào.</div></div>`; 
-        } 
-        else {
-            const formatDate = (dateStr) => {
-                if (!dateStr) return null;
-                return new Date(dateStr).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit', year: 'numeric' });
+        const renderFiltered = () => {
+            const mount = document.getElementById('exam_results_mount');
+            const metaEl = document.getElementById('exam_result_meta');
+            if (!mount) return;
+
+            const tokens = normSearch(state.search).split(/\s+/).filter(Boolean);
+            const filtered = items.filter(it => {
+                if (state.tab === 'open' && !it.isMo) return false;
+                if (state.tab === 'closed' && it.isMo) return false;
+                if (state.tab === 'today' && !it.isToday) return false;
+                if (state.tab === 'mine' && !it.isMine) return false;
+                if (state.subject !== 'all' && it.subjKey !== state.subject) return false;
+                if (state.creator !== 'all' && it.creatorKey !== state.creator) return false;
+                if (state.timeRange === 'today' && !it.isToday) return false;
+                if (state.timeRange === '7d' && (!it.refMs || it.refMs < sevenDaysAgoMs)) return false;
+                if (state.timeRange === 'month' && (!it.refMs || it.refMs < monthStartMs)) return false;
+                if (state.timeRange === 'older' && (!it.refMs || it.refMs >= thirtyDaysAgoMs)) return false;
+                if (tokens.length > 0 && !tokens.every(t => it.haystack.includes(t))) return false;
+                return true;
+            });
+
+            filtered.sort((a, b) => {
+                if (a.isMo !== b.isMo) return a.isMo ? -1 : 1;
+                return b.refMs - a.refMs;
+            });
+
+            document.querySelectorAll('#exam_quick_tabs .exam-tab-pill').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.tab === state.tab);
+            });
+            document.querySelectorAll('#exam_view_seg button').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.mode === state.viewMode);
+            });
+
+            const hasActiveFilters = state.tab !== 'all' || state.subject !== 'all' || state.creator !== 'all' || state.timeRange !== 'all' || tokens.length > 0;
+
+            if (filtered.length === 0) {
+                if (metaEl) metaEl.innerHTML = `<span>Hiển thị 0 / ${items.length} phòng</span>`;
+                mount.innerHTML = `
+                    <div class="text-center p-5">
+                        <i class="bi bi-inbox text-white-50" style="font-size: 3.5rem;"></i>
+                        <div class="text-white-50 mt-3 fw-bold">Không có phòng thi nào khớp bộ lọc hiện tại.</div>
+                        ${hasActiveFilters ? `<button type="button" class="btn btn-sm btn-outline-info rounded-pill mt-3 px-3" onclick="window._examMgmtResetFilters()">Xem tất cả phòng (${items.length})</button>` : ''}
+                    </div>`;
+                return;
+            }
+
+            if (state.viewMode === 'flat') {
+                const slice = filtered.slice(0, state.limit);
+                const remain = filtered.length - slice.length;
+                if (metaEl) {
+                    metaEl.innerHTML = `
+                        <span>Hiển thị <b class="text-white">${slice.length}</b> / ${filtered.length} phòng</span>
+                        ${hasActiveFilters ? `<button type="button" class="btn btn-link btn-sm text-info p-0 text-decoration-none" style="font-size: 0.72rem;" onclick="window._examMgmtResetFilters()">Xóa lọc</button>` : ''}`;
+                }
+                mount.innerHTML = `
+                    <div class="row g-0 g-md-3 m-0">${slice.map(renderCardHtml).join('')}</div>
+                    ${remain > 0 ? `
+                    <div class="text-center mt-3 px-2">
+                        <button type="button" class="btn btn-outline-info rounded-pill px-4 fw-bold btn-sm" onclick="window._examMgmtLoadMore()">
+                            <i class="bi bi-chevron-down me-1"></i>Xem thêm ${Math.min(24, remain)} phòng (còn ${remain})
+                        </button>
+                    </div>` : ''}`;
+                return;
+            }
+
+            // Gom nhóm Accordion (Theo GV / Theo Môn / Theo Lớp / Theo Thời lượng)
+            const gMap = new Map();
+            const addToGroup = (gKey, meta, it) => {
+                if (!gMap.has(gKey)) {
+                    gMap.set(gKey, {
+                        key: gKey,
+                        label: meta.label,
+                        isAdmin: Boolean(meta.isAdmin),
+                        isUnassigned: Boolean(meta.isUnassigned),
+                        rank: meta.rank ?? 1,
+                        sortVal: meta.sortVal ?? 0,
+                        iconClass: meta.iconClass || '',
+                        openCount: 0,
+                        items: []
+                    });
+                }
+                const g = gMap.get(gKey);
+                g.items.push(it);
+                if (it.isMo) g.openCount++;
             };
 
-            exams.forEach((ex, idx) => {
-                let isMo = ex.status === "MỞ" || ex.status === "🟢 MỞ (Thi ngay)";
-                let topBarClass = isMo ? 'status-bar-open' : 'status-bar-closed';
-                let subjectDisplayName = window.subjectConfig && window.subjectConfig[ex.subject_key] ? window.subjectConfig[ex.subject_key].name : ex.subject_key;
-                let safeExStr = encodeURIComponent(JSON.stringify({ code: ex.exam_code, name: ex.exam_name, time: ex.time_limit, status: ex.status, pass: ex.password, users: ex.allowed_users, auto_open: ex.auto_open, auto_close: ex.auto_close }));
-                
-                let openStr = formatDate(ex.auto_open) || "Tự do";
-                let closeStr = formatDate(ex.auto_close) || "Không giới hạn";
-
-                // Tách danh sách đối tượng: phân biệt mã lớp và sinh viên thi bổ sung
-                let allowedTokens = (ex.allowed_users || "")
-                    .split(',')
-                    .map(s => s.trim())
-                    .filter(Boolean);
-
-                let classTokens = [];
-                let extraStudents = [];
-
-                allowedTokens.forEach(tok => {
-                    let matchedStu = userByIdMap[tok.toLowerCase()];
-                    if (matchedStu) {
-                        extraStudents.push(matchedStu);
+            filtered.forEach(it => {
+                if (state.viewMode === 'creator') {
+                    addToGroup(`c:${it.creatorKey}`, {
+                        label: it.creatorGroupTitle,
+                        isAdmin: it.isAdminCreator,
+                        isUnassigned: it.isUnassigned
+                    }, it);
+                } else if (state.viewMode === 'subject') {
+                    addToGroup(`s:${it.subjKey}`, {
+                        label: it.subjectDisplayName
+                    }, it);
+                } else if (state.viewMode === 'class') {
+                    const rawClasses = Array.from(new Set(it.classTokens.filter(Boolean)));
+                    if (rawClasses.includes('ALL')) {
+                        addToGroup('cl:__all__', {
+                            label: 'Tất cả các lớp (ALL)',
+                            rank: 0,
+                            iconClass: 'bi-globe2 text-success'
+                        }, it);
+                    } else if (rawClasses.length > 0) {
+                        rawClasses.forEach(cls => {
+                            addToGroup(`cl:${cls}`, {
+                                label: cls,
+                                rank: 1,
+                                iconClass: 'bi-people-fill text-warning'
+                            }, it);
+                        });
+                    } else if (it.extraStudents.length > 0) {
+                        addToGroup('cl:__extra__', {
+                            label: 'Thi bổ sung / Đặc cách',
+                            rank: 2,
+                            iconClass: 'bi-person-plus-fill text-info'
+                        }, it);
                     } else {
-                        classTokens.push(tok.toUpperCase());
+                        addToGroup('cl:__none__', {
+                            label: 'Chưa gán lớp',
+                            rank: 3,
+                            isUnassigned: true,
+                            iconClass: 'bi-question-circle text-white-50'
+                        }, it);
                     }
-                });
-
-                let extraStudentNamesText = extraStudents
-                    .map(s => `${s.full_name} (${s.student_id}${s.class_code ? ' - ' + s.class_code : ''})`)
-                    .join(', ');
-
-                let extraSearchTokens = extraStudents
-                    .map(s => `${s.full_name} ${s.student_id} ${s.class_code}`)
-                    .join(' ');
-
-                let targetDisplayHtml = '';
-                let targetTitleText = '';
-
-                if (allowedTokens.length === 0) {
-                    targetDisplayHtml = `<i class="bi bi-people-fill text-info me-1"></i> Tất cả`;
-                    targetTitleText = 'Tất cả';
-                } else {
-                    let mainPart = classTokens.length > 0
-                        ? `<div><i class="bi bi-people-fill text-info me-1"></i> ${classTokens.join(', ')}</div>`
-                        : '';
-                    let extraLinesHtml = extraStudents.map(s =>
-                        `<div class="text-warning fw-normal" style="font-size: 0.7rem; line-height: 1.35; margin-top: 2px;">+ <span class="font-monospace">${s.student_id}</span> - ${s.full_name}</div>`
-                    ).join('');
-
-                    targetDisplayHtml = `${mainPart}${extraLinesHtml}`;
-                    targetTitleText = [
-                        classTokens.length > 0 ? `Lớp: ${classTokens.join(', ')}` : '',
-                        extraStudentNamesText ? `SV bổ sung: ${extraStudentNamesText}` : ''
-                    ].filter(Boolean).join(' | ');
+                } else if (state.viewMode === 'duration') {
+                    const mins = parseInt(it.ex.time_limit, 10);
+                    const hasValidMins = !isNaN(mins) && mins > 0;
+                    addToGroup(hasValidMins ? `d:${mins}` : 'd:__none__', {
+                        label: hasValidMins ? `${mins} phút` : 'Chưa đặt thời lượng',
+                        sortVal: hasValidMins ? mins : 999999,
+                        isUnassigned: !hasValidMins,
+                        iconClass: hasValidMins ? 'bi-clock-history text-warning' : 'bi-question-circle text-white-50'
+                    }, it);
                 }
+            });
 
-                let durationSearchStr = ex.time_limit ? `${ex.time_limit} phút ${ex.time_limit}p` : "không giới hạn";
-                let statusSearchStr = isMo ? "đang mở mở" : "đã khóa khóa đóng";
-                let passSearchStr = ex.password ? `mật khẩu ${ex.password}` : "tắt không mật khẩu";
+            const groups = Array.from(gMap.values()).sort((a, b) => {
+                if (state.viewMode === 'duration') {
+                    return a.sortVal - b.sortVal;
+                }
+                if (state.viewMode === 'class') {
+                    if (a.rank !== b.rank) return a.rank - b.rank;
+                    if (b.openCount !== a.openCount) return b.openCount - a.openCount;
+                    return a.label.localeCompare(b.label, 'vi', { numeric: true });
+                }
+                if (b.openCount !== a.openCount) return b.openCount - a.openCount;
+                if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+                if (b.items.length !== a.items.length) return b.items.length - a.items.length;
+                return a.label.localeCompare(b.label, 'vi');
+            });
 
-                let rawSearchText = [
-                    ex.exam_name,
-                    ex.exam_code,
-                    subjectDisplayName,
-                    ex.allowed_users || "tất cả",
-                    extraSearchTokens,
-                    openStr,
-                    closeStr,
-                    durationSearchStr,
-                    statusSearchStr,
-                    passSearchStr
-                ].filter(Boolean).join(" ").toLowerCase();
+            window._examMgmtGroupKeys = groups.map(g => g.key);
+            const autoExpandAll = tokens.length > 0 && groups.length <= 10;
 
-                // Tạo thêm bản không dấu để gõ có dấu hay không dấu đều tìm ra
-                let noAccentSearchText = rawSearchText
-                    .normalize("NFD")
-                    .replace(/[\u0300-\u036f]/g, "")
-                    .replace(/đ/g, "d");
+            const groupNounMap = {
+                creator: 'người tạo',
+                subject: 'môn học',
+                class: 'lớp / nhóm',
+                duration: 'mức thời lượng'
+            };
 
-                let searchStr = `${rawSearchText} ${noAccentSearchText}`.replace(/"/g, "&quot;");
+            if (metaEl) {
+                metaEl.innerHTML = `
+                    <span><b class="text-white">${groups.length}</b> ${groupNounMap[state.viewMode] || 'nhóm'} · <b class="text-white">${filtered.length}</b> phòng</span>
+                    <div class="d-flex gap-3">
+                        <button type="button" class="btn btn-link btn-sm text-info p-0 text-decoration-none" style="font-size: 0.72rem;" onclick="window._examMgmtToggleAllGroups(true)">Mở tất cả</button>
+                        <button type="button" class="btn btn-link btn-sm text-white-50 p-0 text-decoration-none" style="font-size: 0.72rem;" onclick="window._examMgmtToggleAllGroups(false)">Thu gọn</button>
+                    </div>`;
+            }
 
-                html += `
-                <div class="col-12 col-lg-6 exam-col-mobile exam-card-wrapper animate__animated animate__fadeInUp" style="animation-delay: ${idx * 0.05}s;" data-search="${searchStr}">
-                    <div class="premium-exam-card d-flex flex-column h-100 text-white">
-                        
-                        <!-- DẢI MÀU TRẠNG THÁI -->
-                        <div class="exam-status-bar ${topBarClass}"></div>
-                        
-                        <div class="p-3 d-flex flex-column flex-grow-1">
-                            
-                            <!-- HEADER THẺ ĐỀ THI -->
-                            <div class="d-flex justify-content-between align-items-start mb-2">
-                                <div class="pe-2">
-                                    <h5 class="fw-bold text-white mb-2" style="font-size: 1.1rem; line-height: 1.4;">${ex.exam_name}</h5>
-                                    <div class="d-flex align-items-center gap-2 flex-wrap">
-                                        <span class="badge font-monospace text-warning px-2 py-1" style="background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.3);">${ex.exam_code}</span>
-                                        <div class="text-info fw-bold" style="font-size: 0.75rem;"><i class="bi bi-journal-bookmark-fill me-1"></i> ${subjectDisplayName}</div>
-                                    </div>
-                                </div>
-                                
-                                <div class="d-flex flex-column align-items-end flex-shrink-0 pt-1">
-                                    <label class="ios-switch mb-1" title="Bật/Tắt phòng thi">
-                                        <input type="checkbox" ${isMo ? 'checked' : ''} onchange="window.toggle_exam_status('${ex.exam_code}', this.checked ? 'MỞ' : 'ĐÓNG')">
-                                        <span class="ios-slider"></span>
-                                    </label>
-                                    ${isMo ? `<span class="text-success fw-bold mt-1" style="font-size: 0.65rem; letter-spacing: 0.5px;">ĐANG MỞ</span>` : `<span class="text-danger fw-bold mt-1" style="font-size: 0.65rem; letter-spacing: 0.5px;">ĐÃ KHÓA</span>`}
-                                </div>
-                            </div>
-
-                            <!-- LƯỚI THÔNG TIN -->
-                            <div class="info-grid">
-                                <div class="info-item">
-                                    <div class="info-label text-white-50">THỜI LƯỢNG</div>
-                                    <div class="info-value"><i class="bi bi-clock-history text-warning me-1"></i> ${ex.time_limit} phút</div>
-                                </div>
-                                <div class="info-item">
-                                    <div class="info-label text-white-50">ĐỐI TƯỢNG</div>
-                                    <div class="info-value" title="${targetTitleText.replace(/"/g, '&quot;')}">${targetDisplayHtml}</div>
-                                </div>
-                                <div class="info-item">
-                                    <div class="info-label text-white-50">HIỆU LỰC</div>
-                                    <div class="info-value" style="font-size: 0.7rem;"><span class="text-success">${openStr}</span> <br> <span class="text-danger">${closeStr}</span></div>
-                                </div>
-                                <div class="info-item">
-                                    <div class="info-label text-white-50">MẬT KHẨU</div>
-                                    <div class="info-value">${ex.password ? `<span class="text-danger"><i class="bi bi-key-fill"></i> ${ex.password}</span>` : `<span class="text-white-50">Tắt</span>`}</div>
-                                </div>
-                            </div>
+            mount.innerHTML = groups.map((g, gIdx) => {
+                const isOpenGrp = autoExpandAll || Boolean(state.expandedGroups[g.key]) || (groups.length === 1);
+                const iconClass = g.iconClass || (state.viewMode === 'creator'
+                    ? (g.isAdmin ? 'bi-shield-check text-warning' : (g.isUnassigned ? 'bi-question-circle text-white-50' : 'bi-person-badge-fill text-info'))
+                    : 'bi-journal-bookmark-fill text-info');
+                return `
+                <div class="exam-group-card">
+                    <button type="button" class="exam-group-hdr" onclick="window._examMgmtToggleGroup(${gIdx})">
+                        <div class="d-flex align-items-center gap-2" style="min-width: 0;">
+                            <i class="bi ${iconClass} fs-5 flex-shrink-0"></i>
+                            <span class="fw-bold text-truncate" style="font-size: 0.92rem;">${escHtml(g.label)}</span>
                         </div>
-
-                        <!-- 🌟 THANH CÔNG CỤ: HIỆN ĐỦ 6 NÚT NGANG (CÓ NÚT XUẤT WORD IN GIẤY) -->
-                        <div class="p-0 border-top d-flex flex-nowrap w-100 bg-transparent mt-auto" style="border-color: rgba(255,255,255,0.05) !important;">
-                            
-                            <!-- 1. NÚT ĐIỂM DANH -->
-                            <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-primary bg-transparent border-0 border-end border-secondary" style="border-radius: 0; border-color: rgba(255,255,255,0.05) !important;" onclick="window.open_roll_call_modal('${ex.exam_code}')" title="Điểm danh">
-                                <i class="bi bi-clipboard-check fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">ĐIỂM DANH</span>
-                            </button>
-                            
-                            <!-- 2. Nút Giám Sát -->
-                            <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-info bg-transparent border-0 border-end border-secondary" style="border-radius: 0; border-color: rgba(255,255,255,0.05) !important;" onclick="window.open_student_control_modal('${ex.exam_code}')" title="Giám sát phòng thi">
-                                <i class="bi bi-person-video3 fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">GIÁM SÁT</span>
-                            </button>
-
-                            <!-- 3. Nút Xuất Word (Mới) -->
-                            <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center bg-transparent border-0 border-end border-secondary" style="border-radius: 0; color: #38bdf8; border-color: rgba(255,255,255,0.05) !important;" onclick="window.export_exam_to_word('${ex.exam_code}')" title="Xuất đề thi ra file Word (.doc) để in giấy">
-                                <i class="bi bi-file-earmark-word-fill fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">XUẤT WORD</span>
-                            </button>
-                            
-                            <!-- 4. Nút Copy -->
-                            <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-success bg-transparent border-0 border-end border-secondary" style="border-radius: 0; border-color: rgba(255,255,255,0.05) !important;" onclick="window.duplicate_exam('${ex.exam_code}')" title="Nhân bản đề">
-                                <i class="bi bi-files fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">COPY</span>
-                            </button>
-
-                            <!-- 5. Nút Sửa Đề -->
-                            <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-warning bg-transparent border-0 border-end border-secondary" style="border-radius: 0; border-color: rgba(255,255,255,0.05) !important;" onclick="window.open_edit_exam_modal('${safeExStr}')" title="Sửa đề thi">
-                                <i class="bi bi-pencil-square fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">SỬA ĐỀ</span>
-                            </button>
-                            
-                            <!-- 6. Nút Xóa -->
-                            <button class="btn py-2 px-0 fw-bold flex-grow-1 d-flex flex-column align-items-center justify-content-center text-danger bg-transparent border-0" style="border-radius: 0;" onclick="window.delete_online_exam('${ex.exam_code}', '${ex.exam_name}')" title="Xóa đề thi">
-                                <i class="bi bi-trash3 fs-5 mb-1"></i> <span style="font-size: 0.52rem; white-space: nowrap;">XÓA ĐỀ</span>
-                            </button>
-                            
-                        </div> <!-- Đóng thanh công cụ -->
-                    </div> <!-- Đóng khung Card bên ngoài -->
+                        <div class="d-flex align-items-center gap-2 flex-shrink-0">
+                            ${g.openCount > 0 ? `<span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-50" style="font-size: 0.68rem;">${g.openCount} mở</span>` : ''}
+                            <span class="badge bg-secondary bg-opacity-25 text-white-50 border border-secondary border-opacity-50" style="font-size: 0.68rem;">${g.items.length} phòng</span>
+                            <i class="bi ${isOpenGrp ? 'bi-chevron-up text-info' : 'bi-chevron-down text-white-50'}"></i>
+                        </div>
+                    </button>
+                    ${isOpenGrp ? `<div class="exam-group-body"><div class="row g-0 g-md-3 m-0">${g.items.map(renderCardHtml).join('')}</div></div>` : ''}
                 </div>`;
-            });
-        }
-        
-        html += `</div>`; // Đóng row
-        container.innerHTML = html;
-
-        // Bổ sung hàm tìm kiếm phòng thi trực tiếp (hỗ trợ tìm nhiều điều kiện & có/không dấu)
-        window.filter_exam_list = function(val) {
-            let normVal = String(val || "")
-                .toLowerCase()
-                .normalize("NFD")
-                .replace(/[\u0300-\u036f]/g, "")
-                .replace(/đ/g, "d")
-                .trim();
-
-            let tokens = normVal ? normVal.split(/\s+/) : [];
-            let cards = document.querySelectorAll('.exam-card-wrapper');
-
-            cards.forEach(c => {
-                if (tokens.length === 0) {
-                    c.classList.remove('d-none');
-                    return;
-                }
-                let haystack = (c.getAttribute('data-search') || c.innerText || "").toLowerCase();
-                let isMatch = tokens.every(t => haystack.includes(t));
-                if (isMatch) c.classList.remove('d-none');
-                else c.classList.add('d-none');
-            });
+            }).join('');
         };
+
+        window._examMgmtSetTab = (tab) => {
+            state.tab = tab;
+            state.limit = 24;
+            renderFiltered();
+        };
+        window._examMgmtSetFilter = (key, val) => {
+            state[key] = val;
+            state.limit = 24;
+            renderFiltered();
+        };
+        window._examMgmtSetView = (mode) => {
+            state.viewMode = mode;
+            state.limit = 24;
+            renderFiltered();
+        };
+        window._examMgmtToggleGroup = (gIdx) => {
+            const gKey = window._examMgmtGroupKeys?.[gIdx];
+            if (!gKey) return;
+            state.expandedGroups[gKey] = !state.expandedGroups[gKey];
+            renderFiltered();
+        };
+        window._examMgmtToggleAllGroups = (expand) => {
+            (window._examMgmtGroupKeys || []).forEach(k => {
+                state.expandedGroups[k] = Boolean(expand);
+            });
+            renderFiltered();
+        };
+        window._examMgmtLoadMore = () => {
+            state.limit += 24;
+            renderFiltered();
+        };
+        window._examMgmtResetFilters = () => {
+            state.tab = 'all';
+            state.subject = 'all';
+            state.creator = 'all';
+            state.timeRange = 'all';
+            state.search = '';
+            state.limit = 24;
+            const sb = document.getElementById('exam_search_bar');
+            const sf = document.getElementById('exam_filter_subject');
+            const cf = document.getElementById('exam_filter_creator');
+            const tf = document.getElementById('exam_filter_time');
+            if (sb) sb.value = '';
+            if (sf) sf.value = 'all';
+            if (cf) cf.value = 'all';
+            if (tf) tf.value = 'all';
+            renderFiltered();
+        };
+        window.filter_exam_list = (val) => {
+            state.search = String(val ?? '');
+            state.limit = 24;
+            renderFiltered();
+        };
+
+        renderFiltered();
 
     } catch(err) { 
         container.innerHTML = `<div class="text-danger p-5 text-center">Lỗi tải đề: ${err.message}</div>`; 
@@ -10371,6 +11831,13 @@ window.submit_online_exam_to_server = async function() {
     let name = document.getElementById('create_ex_name').value.trim();
 
     if (!code || !time || !name) return window.show_toast("⚠️ Vui lòng nhập đủ: Mã đề, Tên kỳ thi và Thời gian!", true);
+
+    const createMismatchConfirm = document.getElementById('create_exam_mismatch_confirm_chk');
+    if (createMismatchConfirm && !createMismatchConfirm.checked) {
+        window.show_toast("⚠️ Vui lòng tích ô xác nhận cho thi ghép / thi lại ở dòng cảnh báo màu vàng trước khi Lưu!", true);
+        createMismatchConfirm.focus();
+        return;
+    }
     
     // Đổi trạng thái nút bấm
     if (btn) {
@@ -10412,7 +11879,25 @@ window.submit_online_exam_to_server = async function() {
         return (typeof window.dtlocal_to_iso === 'function') ? window.dtlocal_to_iso(val) : new Date(val).toISOString();
     };
 
-    // 5. GÓI DỮ LIỆU (Giữ nguyên tên cột questions_json theo CSDL của thầy)
+    // 5. XÁC ĐỊNH NGƯỜI TẠO & GÓI DỮ LIỆU
+    const strictScopeForCreate = (typeof window.get_strict_teacher_scope === 'function')
+        ? await window.get_strict_teacher_scope()
+        : null;
+    const creatorId = String(
+        window.current_student_id ||
+        window.current_rbac_profile?.student_id ||
+        strictScopeForCreate?.teacherId ||
+        ''
+    ).trim();
+
+    if (!creatorId) {
+        if (btn) {
+            btn.innerHTML = originalText;
+            btn.classList.remove('disabled');
+        }
+        return window.show_toast("⚠️ Không xác định được tài khoản tạo phòng, vui lòng đăng nhập lại!", true);
+    }
+
     let payload = {
         exam_code: code, 
         subject_key: window.current_subject, 
@@ -10423,7 +11908,8 @@ window.submit_online_exam_to_server = async function() {
         questions_json: cleanQuestions, 
         allowed_users: finalAllowed,
         auto_open: safe_iso(document.getElementById('create_ex_open').value),
-        auto_close: safe_iso(document.getElementById('create_ex_close').value)
+        auto_close: safe_iso(document.getElementById('create_ex_close').value),
+        created_by: creatorId
     };
 
     // 6. GỬI LÊN SUPABASE
@@ -10455,6 +11941,13 @@ window.submit_online_exam_to_server = async function() {
 };
 
 window.save_edit_exam = async function(code) {
+    const editMismatchConfirm = document.getElementById('edit_exam_mismatch_confirm_chk');
+    if (editMismatchConfirm && !editMismatchConfirm.checked) {
+        window.show_toast("⚠️ Vui lòng tích ô xác nhận cho thi ghép / thi lại ở dòng cảnh báo màu vàng trước khi Lưu!", true);
+        editMismatchConfirm.focus();
+        return;
+    }
+
     let btn = document.getElementById('btn_save_edit_exam');
     let ori = btn.innerHTML;
     btn.innerHTML = `<span class="spinner-border spinner-border-sm"></span>`; btn.disabled = true;
@@ -10518,13 +12011,247 @@ window.toggle_exam_status = function(code, newStatus) {
 };
 
 window.delete_online_exam = function(code, name) {
-    window.show_alert("CẢNH BÁO XÓA", `Xóa vĩnh viễn đề thi: <br><b class="text-danger">${name}</b>?`, async function(ans) {
-        if (!ans) return;
-        try {
-            const { error } = await db.from('online_exams').delete().eq('exam_code', code);
-            if (error) throw error; window.show_toast("✅ Đã xóa!"); window.render_exam_management();
-        } catch(err) { window.show_toast("❌ Lỗi: " + err.message, true); }
+    const safeName = String(name || code || '').replace(/[&<>"']/g, m => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[m]));
+
+    window.show_alert(
+        "CHUYỂN VÀO THÙNG RÁC",
+        `Chuyển phòng thi <b class="text-warning">${safeName}</b> (<span class="font-monospace">${code}</span>) vào Thùng rác?<br><br>` +
+        `<small class="text-white-50 d-block text-start">` +
+        `• Phòng sẽ tự động <b>ĐÓNG</b> và ẩn khỏi danh sách giám sát.<br>` +
+        `• Toàn bộ <b>điểm thi của sinh viên được lưu trữ vĩnh viễn</b>, không bị xóa.<br>` +
+        `• Bạn có thể bấm nút <b>Thùng rác</b> để tìm và khôi phục lại bất cứ lúc nào.</small>`,
+        async function(ans) {
+            if (!ans) return;
+            try {
+                const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+                const deletedBy = window.current_student_name || window.current_student_id || 'Admin';
+                const { error } = await clientDb
+                    .from('online_exams')
+                    .update({
+                        is_deleted: true,
+                        status: 'ĐÓNG',
+                        deleted_at: new Date().toISOString(),
+                        deleted_by: deletedBy
+                    })
+                    .eq('exam_code', code);
+
+                if (error) throw error;
+                window.show_toast("🗑️ Đã chuyển phòng thi vào Thùng rác (điểm vẫn được giữ nguyên)!");
+                window.render_exam_management();
+            } catch (err) {
+                window.show_toast("❌ Lỗi: " + err.message, true);
+            }
+        }
+    );
+};
+
+window.open_exam_trash_modal = function() {
+    let oldModal = document.getElementById('exam_trash_modal_overlay');
+    if (oldModal) oldModal.remove();
+
+    const overlay = document.createElement('div');
+    overlay.id = 'exam_trash_modal_overlay';
+    overlay.className = 'exam-trash-overlay';
+    overlay.onclick = function(e) {
+        if (e.target === overlay) overlay.remove();
+    };
+
+    overlay.innerHTML = `
+        <style>
+            .exam-trash-overlay {
+                position: fixed; inset: 0; z-index: 1060;
+                background: rgba(0, 0, 0, 0.8);
+                display: flex; align-items: center; justify-content: center;
+                padding: 12px;
+            }
+            .exam-trash-sheet {
+                width: 100%; max-width: 760px; max-height: 88vh;
+                background: #0d0f11; border: 1px solid #2b3035; border-radius: 16px;
+                display: flex; flex-direction: column; overflow: hidden;
+                box-shadow: 0 12px 40px rgba(0, 0, 0, 0.75);
+            }
+            .tiktok-action-circle {
+                width: 40px; height: 40px; border-radius: 50% !important;
+                background: transparent !important;
+                border: 1px solid rgba(255, 255, 255, 0.45) !important;
+                color: #ffffff !important;
+                display: inline-flex; align-items: center; justify-content: center;
+                padding: 0 !important; flex-shrink: 0;
+                box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+                transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+            }
+            .tiktok-action-circle:hover, .tiktok-action-circle:active {
+                background: transparent !important;
+                border-color: #ffffff !important;
+                box-shadow: 0 4px 14px rgba(255, 255, 255, 0.2);
+                transform: scale(1.07);
+            }
+            .trash-exam-card {
+                background: #121416; border: 1px solid #2b3035; border-radius: 16px;
+                overflow: hidden; transition: 0.25s;
+            }
+            .trash-exam-card:hover {
+                border-color: #0ea5e9; background: #1e293b;
+            }
+            @media (max-width: 767.98px) {
+                .exam-trash-overlay { padding: 0 !important; }
+                .exam-trash-sheet {
+                    max-width: 100% !important; height: 100dvh !important; max-height: 100dvh !important;
+                    border-radius: 0 !important; border: none !important;
+                }
+                .trash-list-scroll { padding: 0.5px !important; gap: 2px !important; }
+                .trash-exam-card {
+                    border-radius: 0 !important;
+                    border-left: none !important; border-right: none !important;
+                    border-top: 1px solid rgba(255,255,255,0.06) !important;
+                    border-bottom: 1px solid rgba(255,255,255,0.06) !important;
+                }
+            }
+        </style>
+
+        <div class="exam-trash-sheet text-white animate__animated animate__fadeInUp animate__faster">
+            <!-- HEADER ĐỒNG BỘ 1 NỀN TỐI GIẢN -->
+            <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark">
+                <button type="button" class="tiktok-action-circle"
+                        onclick="document.getElementById('exam_trash_modal_overlay')?.remove()"
+                        title="Đóng thùng rác" aria-label="Đóng thùng rác">
+                    <i class="bi bi-chevron-left fs-5"></i>
+                </button>
+                <div class="text-center flex-grow-1 px-2 text-truncate">
+                    <h6 class="text-white fw-bold mb-0 text-uppercase" style="font-size: 1.05rem; letter-spacing: 0.5px;">
+                        THÙNG RÁC PHÒNG THI
+                    </h6>
+                    <div class="text-success text-truncate" style="font-size: 0.68rem;">
+                        <i class="bi bi-shield-check me-1"></i>Điểm thi được lưu trữ vĩnh viễn
+                    </div>
+                </div>
+                <div style="width: 40px; flex-shrink: 0;"></div>
+            </div>
+
+            <!-- Ô TÌM KIẾM ĐỒNG BỘ .exam-search-bar -->
+            <div class="p-2 px-md-3">
+                <div class="position-relative w-100">
+                    <i class="bi bi-search position-absolute top-50 translate-middle-y text-white-50" style="left: 12px; font-size: 0.9rem;"></i>
+                    <input type="text" id="exam_trash_search_input"
+                           class="form-control exam-search-bar w-100 shadow-sm"
+                           placeholder="Tìm mã đề, tên phòng thi, lớp, môn học, người xóa..."
+                           oninput="window.render_exam_trash_items(this.value)" autocomplete="off">
+                </div>
+            </div>
+
+            <!-- DANH SÁCH TRÀN VIỀN -->
+            <div id="exam_trash_list_body" class="trash-list-scroll px-md-3 pb-3 d-flex flex-column gap-2 overflow-auto flex-grow-1"></div>
+        </div>
+    `;
+
+    document.body.appendChild(overlay);
+    window.render_exam_trash_items('');
+};
+
+window.render_exam_trash_items = function(keyword = '') {
+    const body = document.getElementById('exam_trash_list_body');
+    if (!body) return;
+
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[m]));
+    const norm = (s) => String(s || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/g, "d");
+
+    const kwNorm = norm(keyword).trim();
+    const tokens = kwNorm ? kwNorm.split(/\s+/) : [];
+
+    const list = (window._examTrashList || []).filter(ex => {
+        if (tokens.length === 0) return true;
+        const subjName = (window.subjectConfig && window.subjectConfig[ex.subject_key])
+            ? window.subjectConfig[ex.subject_key].name
+            : (ex.subject_key || '');
+        const hay = norm(`${ex.exam_code || ''} ${ex.exam_name || ''} ${subjName} ${ex.allowed_users || 'tat ca'} ${ex.deleted_by || ''}`);
+        return tokens.every(t => hay.includes(t));
     });
+
+    if (list.length === 0) {
+        body.innerHTML = `
+            <div class="text-center py-5 text-white-50 my-auto">
+                <i class="bi bi-inbox fs-1 d-block mb-2 opacity-50"></i>
+                <div>${tokens.length > 0 ? 'Không tìm thấy phòng thi phù hợp trong Thùng rác.' : 'Thùng rác đang trống.'}</div>
+            </div>`;
+        return;
+    }
+
+    body.innerHTML = list.map(ex => {
+        const subjName = (window.subjectConfig && window.subjectConfig[ex.subject_key])
+            ? window.subjectConfig[ex.subject_key].name
+            : (ex.subject_key || 'Không rõ môn');
+        const targetText = (ex.allowed_users && ex.allowed_users.trim()) ? ex.allowed_users : 'Tất cả';
+        const delTime = ex.deleted_at
+            ? new Date(ex.deleted_at).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit', year: 'numeric' })
+            : 'Không rõ';
+        const delBy = ex.deleted_by || 'Không rõ';
+        const safeCodeArg = String(ex.exam_code || '').replace(/'/g, "\\'");
+
+        return `
+        <div class="trash-exam-card text-white">
+            <div class="exam-status-bar status-bar-closed"></div>
+            <div class="p-3 d-flex justify-content-between align-items-center gap-3">
+                <div style="min-width: 0; flex: 1;">
+                    <div class="fw-bold text-white mb-1 text-truncate" style="font-size: 1rem;">${esc(ex.exam_name)}</div>
+                    <div class="d-flex align-items-center gap-2 flex-wrap mb-1" style="font-size: 0.75rem;">
+                        <span class="badge font-monospace text-warning px-2 py-1" style="background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.3);">${esc(ex.exam_code)}</span>
+                        <span class="text-info fw-bold"><i class="bi bi-journal-bookmark-fill me-1"></i>${esc(subjName)}</span>
+                        <span class="text-white-50">|</span>
+                        <span class="text-light"><i class="bi bi-people-fill text-success me-1"></i>${esc(targetText)}</span>
+                    </div>
+                    <div class="text-white-50" style="font-size: 0.72rem;">
+                        <i class="bi bi-clock-history me-1"></i>Xóa lúc: <span class="text-light">${esc(delTime)}</span>
+                        &nbsp;•&nbsp;
+                        <i class="bi bi-person me-1"></i>Bởi: <span class="text-light">${esc(delBy)}</span>
+                    </div>
+                </div>
+
+                <!-- NÚT KHÔI PHỤC TRÒN, VIỀN TRẮNG MỎNG, TRONG SUỐT, CHỈ ICON -->
+                <button type="button" class="tiktok-action-circle"
+                        onclick="window.restore_exam_from_trash('${safeCodeArg}')"
+                        title="Khôi phục phòng thi" aria-label="Khôi phục phòng thi">
+                    <i class="bi bi-arrow-counterclockwise fs-5"></i>
+                </button>
+            </div>
+        </div>`;
+    }).join('');
+};
+
+window.restore_exam_from_trash = async function(examCode) {
+    if (!examCode) return;
+    try {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        const { error } = await clientDb
+            .from('online_exams')
+            .update({
+                is_deleted: false,
+                deleted_at: null,
+                deleted_by: null
+                // Giữ nguyên status = 'ĐÓNG' để giảng viên kiểm tra rồi chủ động gạt MỞ lại
+            })
+            .eq('exam_code', examCode);
+
+        if (error) throw error;
+
+        window._examTrashList = (window._examTrashList || []).filter(e => e.exam_code !== examCode);
+        const searchVal = document.getElementById('exam_trash_search_input')?.value || '';
+        window.render_exam_trash_items(searchVal);
+
+        const badge = document.getElementById('exam_trash_badge_count');
+        if (badge) {
+            badge.textContent = window._examTrashList.length;
+            badge.className = `badge rounded-pill ${window._examTrashList.length > 0 ? 'bg-danger' : 'bg-secondary'} ms-1`;
+        }
+
+        window.show_toast(`♻️ Đã khôi phục phòng thi [${examCode}] (đang ở trạng thái ĐÓNG)!`);
+        window.render_exam_management();
+    } catch (err) {
+        window.show_toast("❌ Lỗi khôi phục: " + err.message, true);
+    }
 };
 
 window.fetch_and_render_active_exams = async function() {
@@ -10545,6 +12272,7 @@ window.fetch_and_render_active_exams = async function() {
         let sClass = String(window.current_class_code || currentRole).toLowerCase();
 
         exams.forEach(ex => {
+            if (ex.is_deleted === true) return;
             if (ex.auto_close && new Date(ex.auto_close) < now) return; 
             if (currentRole === 'all' || currentRole === 'admin' || currentRole === 'teacher') { 
                 validExams.push(ex); return; 
@@ -11315,126 +13043,6 @@ window.close_live_monitor = function() {
 window.exam_future_timeouts = window.exam_future_timeouts || [];
 window.exam_dom_countdown = null;
 
-window.fetch_and_render_active_exams = async function() {
-    let container = document.getElementById('dash_subject_cards_container'); 
-    if (!container) return;
-    
-    try {
-        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-        // Lấy các phòng thi đang ở trạng thái MỞ
-        const { data: exams, error } = await clientDb.from('online_exams')
-                                       .select('*')
-                                       .in('status', ['MỞ', '🟢 MỞ (Thi ngay)'])
-                                       .order('created_at', { ascending: false });
-        if (error) throw error;
-        
-        let oldWrap = document.getElementById('active_exams_wrapper'); 
-        if (oldWrap) oldWrap.remove(); 
-
-        // 1. Dọn dẹp các đồng hồ báo thức cũ để tránh đụng độ
-        window.exam_future_timeouts.forEach(t => clearTimeout(t));
-        window.exam_future_timeouts = [];
-        if (window.exam_dom_countdown) clearInterval(window.exam_dom_countdown);
-
-        if (!exams || exams.length === 0) return;
-
-        let validExams = []; 
-        let now = new Date(); 
-        let currentRole = window.current_user_role || "";
-        let sId = (window.current_student_id || "").toLowerCase();
-        let sClass = (window.current_class_code || currentRole).toLowerCase();
-
-        exams.forEach(ex => {
-            if (ex.auto_close && new Date(ex.auto_close) < now) return; 
-            
-            let allowedArr = (ex.allowed_users || "").split(',').map(s => s.trim().toLowerCase()).filter(s => s !== "");
-            if (allowedArr.length === 0) return;
-            
-            let isAllowed = (currentRole === 'all' || currentRole === 'admin' || currentRole === 'teacher') ||
-                            allowedArr.includes('all') || allowedArr.includes(sId) || (sClass && allowedArr.includes(sClass));
-            
-            if (!isAllowed) return;
-
-            // 2. TÍNH TOÁN THỜI GIAN ĐỂ XÁC ĐỊNH TÀNG HÌNH HAY HIỂN THỊ
-            let openTime = ex.auto_open ? new Date(ex.auto_open) : null;
-            let diffSec = openTime ? Math.floor((openTime - now) / 1000) : -1;
-
-            if (diffSec > 300) {
-                // 🛑 Lớn hơn 5 phút (300 giây): Tàng hình.
-                // Cài đồng hồ báo thức: Khi nào thời gian tụt xuống đúng 300 giây thì tự động vẽ lại giao diện!
-                let timeUntil5Mins = (diffSec - 300) * 1000;
-                let t = setTimeout(() => { window.fetch_and_render_active_exams(); }, timeUntil5Mins);
-                window.exam_future_timeouts.push(t);
-            } else {
-                // 🟢 Đang trong phạm vi 5 phút hoặc đã mở thi: Đưa vào danh sách vẽ lên màn hình
-                validExams.push({ ...ex, diffSec });
-            }
-        });
-
-        if (validExams.length === 0) return;
-
-        let html = `<div id="active_exams_wrapper" class="col-12 px-1 mb-2 animate__animated animate__fadeInDown">
-            <div class="glass-panel p-3" style="border: 2px dashed #ef4444; background: rgba(239, 68, 68, 0.15); border-radius: 16px;">
-                <h6 class="fw-bold text-danger mb-3 text-uppercase"><i class="bi bi-fire me-2"></i>KỲ THI TRỰC TUYẾN</h6>
-                <div class="d-flex flex-column gap-2">`;
-        
-        let hasCountdown = false;
-
-        validExams.forEach(ex => {
-            let safeEx = encodeURIComponent(JSON.stringify({ 
-                examCode: ex.exam_code, subjectKey: ex.subject_key, examName: ex.exam_name, 
-                timeLimit: ex.time_limit, hasPassword: ex.password && ex.password !== "", 
-                password: ex.password, questionsJSON: ex.questions_json 
-            }));
-            let subjectDisplayName = window.subjectConfig[ex.subject_key] ? window.subjectConfig[ex.subject_key].name : ex.subject_key;
-            
-            let actionBtn = "";
-            let timeNotice = "";
-
-            if (ex.diffSec > 0 && ex.diffSec <= 300) {
-                // Đang trong 5 phút đếm ngược (Trạng thái vàng chớp nháy)
-                hasCountdown = true;
-                actionBtn = `<button id="btn_ex_${ex.exam_code}" class="btn btn-warning fw-bold rounded-pill px-4 py-2 shadow-lg animate__animated animate__pulse animate__infinite live-exam-btn" data-ex="${safeEx}" data-open="${ex.auto_open}" style="background: linear-gradient(135deg, #f59e0b, #ef4444); color: white; border: 2px solid #fff;">
-                    SẴN SÀNG (--) <i class="bi bi-arrow-right-circle-fill"></i>
-                </button>`;
-                timeNotice = `<span id="notice_ex_${ex.exam_code}" class="text-warning fw-bold"><i class="bi bi-stopwatch-fill me-1"></i> Sắp mở!</span>`;
-            } else {
-                // Đã mở (Trạng thái đỏ)
-                actionBtn = `<button class="btn btn-danger fw-bold rounded-pill px-4 py-2 shadow-lg" onclick="window.join_online_exam('${safeEx}')">
-                    THI NGAY <i class="bi bi-arrow-right-circle-fill"></i>
-                </button>`;
-                timeNotice = `<span class="text-success fw-bold"><i class="bi bi-broadcast me-1"></i> Đang diễn ra</span>`;
-            }
-
-            html += `<div class="p-3 rounded-3 d-flex flex-column flex-md-row justify-content-between align-items-md-center shadow-sm gap-2" style="background: rgba(0,0,0,0.5); border-left: 5px solid ${ex.diffSec > 0 ? '#f59e0b' : '#ef4444'};">
-                <div>
-                    <div class="fw-bold text-white mb-1" style="font-size: 1rem;">${ex.exam_name}</div>
-                    <div class="text-white-50 d-flex align-items-center gap-2 flex-wrap" style="font-size: 0.75rem;">
-                        <span class="badge bg-danger shadow-sm">Mã: ${ex.exam_code}</span>
-                        <span>Môn: <b class="text-info">${subjectDisplayName}</b></span>
-                        <span class="text-secondary">|</span>
-                        <span><b>${ex.time_limit}</b> phút</span>
-                        <span class="text-secondary">|</span>
-                        ${timeNotice}
-                    </div>
-                </div>
-                ${actionBtn}
-            </div>`;
-        });
-        html += `</div></div></div>`;
-        
-        let firstCard = container.querySelector('.animate__fadeInUp');
-        if (firstCard) firstCard.insertAdjacentHTML('beforebegin', html); 
-        else container.insertAdjacentHTML('beforeend', html);
-
-        // 3. Nếu có phòng đang trong giai đoạn 5 phút, kích hoạt đồng hồ đếm trên giao diện
-        if (hasCountdown) {
-            window.start_dom_exam_countdown();
-        }
-
-    } catch(err) { console.error("Lỗi kéo đề thi:", err); }
-};
-
 // =========================================================================
 // 🚀 ĐỘNG CƠ CẬP NHẬT ĐỒNG HỒ TRÊN GIAO DIỆN (KHÔNG GỌI MÁY CHỦ)
 // =========================================================================
@@ -11656,13 +13264,33 @@ window.duplicate_exam = async function(oldExamCode) {
             let newExam = { ...oldExam };
             if (newExam.id !== undefined) delete newExam.id; 
             
-            // Cập nhật thông tin phòng mới
+            // Xác định người nhân bản làm chủ phòng mới
+            const strictScopeForDup = (typeof window.get_strict_teacher_scope === 'function')
+                ? await window.get_strict_teacher_scope()
+                : null;
+            const dupCreatorId = String(
+                window.current_student_id ||
+                window.current_rbac_profile?.student_id ||
+                strictScopeForDup?.teacherId ||
+                ''
+            ).trim();
+            if (!dupCreatorId) {
+                throw new Error("Không xác định được tài khoản hiện tại, vui lòng đăng nhập lại!");
+            }
+
+            // Cập nhật thông tin phòng mới & đặt lại trạng thái an toàn
             newExam.exam_code = newCode;
             newExam.exam_name = newName;
-            newExam.allowed_users = ''; // Làm rỗng danh sách lớp
-            newExam.auto_open = null;   // Xóa giờ cài đặt cũ
+            newExam.created_by = dupCreatorId;
+            newExam.status = 'ĐÓNG';
+            newExam.allowed_users = '';
+            newExam.absent_list = null;
+            newExam.auto_open = null;
             newExam.auto_close = null;
-            if (newExam.created_at !== undefined) newExam.created_at = new Date().toISOString();
+            newExam.is_deleted = false;
+            newExam.deleted_at = null;
+            newExam.deleted_by = null;
+            newExam.created_at = new Date().toISOString();
 
             // Đẩy lên Supabase
             const { error: errNew } = await clientDb.from('online_exams').insert([newExam]);
@@ -11752,16 +13380,176 @@ window.mark_student_absent = function(examCode, studentId, studentName) {
 };
 
 // =========================================================================
-// 📋 ADMIN: MODULE ĐIỂM DANH CHUYÊN NGHIỆP TRƯỚC GIỜ THI (BẢN NÂNG CẤP)
+// 📋 ADMIN: MODULE ĐIỂM DANH CHUYÊN NGHIỆP (HỖ TRỢ NGHỈ HỌC / BẢO LƯU / CHUYỂN ĐIỂM CỐ ĐỊNH)
 // =========================================================================
+window._STUDY_STATUS_META = {
+    active: {
+        label: 'Đang học',
+        short: 'Đang học',
+        btnStyle: '',
+        rowBg: 'rgba(255,255,255,0.04)',
+        rowBorder: 'rgba(255,255,255,0.08)',
+        opacity: '1',
+        icon: 'bi-person-check-fill'
+    },
+    dropped: {
+        label: 'Nghỉ học',
+        short: 'Nghỉ học',
+        btnStyle: 'background:#334155;color:#fecaca;border:1px solid rgba(248,113,113,0.55);',
+        rowBg: 'rgba(100,116,139,0.12)',
+        rowBorder: 'rgba(148,163,184,0.45)',
+        opacity: '0.70',
+        icon: 'bi-person-slash'
+    },
+    reserved: {
+        label: 'Bảo lưu',
+        short: 'Bảo lưu',
+        btnStyle: 'background:rgba(14,165,233,0.18);color:#7dd3fc;border:1px solid rgba(56,189,248,0.6);',
+        rowBg: 'rgba(14,165,233,0.08)',
+        rowBorder: 'rgba(56,189,248,0.45)',
+        opacity: '0.80',
+        icon: 'bi-pause-circle-fill'
+    },
+    credit_transfer: {
+        label: 'Chuyển điểm',
+        short: 'Chuyển điểm',
+        btnStyle: 'background:rgba(168,85,247,0.20);color:#e9d5ff;border:1px solid rgba(192,132,252,0.6);',
+        rowBg: 'rgba(168,85,247,0.09)',
+        rowBorder: 'rgba(192,132,252,0.45)',
+        opacity: '0.80',
+        icon: 'bi-arrow-left-right'
+    }
+};
+
+window._rcEsc = (s) => String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+window._rcNormStatus = (raw) => {
+    const v = String(raw || '').trim().toLowerCase();
+    return ['dropped', 'reserved', 'credit_transfer'].includes(v) ? v : 'active';
+};
+
+window._rcBuildRowInnerAndStyle = function(examCode, idx, rawId, fullName, classCode, isSub, isAbsent, studyStatus, studyNote) {
+    const esc = window._rcEsc;
+    const st = window._rcNormStatus(studyStatus);
+    const meta = window._STUDY_STATUS_META[st];
+    const isSpecial = st !== 'active';
+
+    let rowBg = 'rgba(255,255,255,0.04)';
+    let rowBorder = 'rgba(255,255,255,0.08)';
+    let rowOpacity = '1';
+
+    if (!isSub && isSpecial) {
+        rowBg = meta.rowBg;
+        rowBorder = meta.rowBorder;
+        rowOpacity = meta.opacity;
+    } else if (!isSub && isAbsent) {
+        rowBg = 'rgba(239,68,68,0.08)';
+        rowBorder = 'rgba(239,68,68,0.5)';
+        rowOpacity = '0.45';
+    }
+
+    const rowStyle = `border: 1px solid ${rowBorder}; background: ${rowBg}; opacity: ${rowOpacity}; transition: 0.2s;`;
+
+    let actionHtml = '';
+    if (isSub) {
+        actionHtml = `
+            <div class="d-flex align-items-center gap-1">
+                <span class="badge bg-success py-2 px-2" style="min-width: 82px;"><i class="bi bi-check2-all"></i> Đã nộp</span>
+                <button type="button" class="btn btn-sm btn-outline-secondary px-2" style="height: 31px; border-radius: 8px;" title="Gắn Nghỉ học / Bảo lưu / Chuyển điểm cho các lần thi sau" onclick="window.open_study_status_picker(this, '${esc(examCode)}')"><i class="bi bi-three-dots-vertical"></i></button>
+            </div>`;
+    } else if (isSpecial) {
+        actionHtml = `
+            <div class="d-flex align-items-center gap-1">
+                <button type="button" class="btn btn-sm fw-bold text-nowrap px-2" style="min-width: 98px; height: 31px; border-radius: 8px; font-size: 0.78rem; ${meta.btnStyle}" title="Bấm để đổi trạng thái hoặc khôi phục Đang học" onclick="window.open_study_status_picker(this, '${esc(examCode)}')">
+                    <i class="bi ${meta.icon} me-1"></i>${meta.short}
+                </button>
+                <button type="button" class="btn btn-sm btn-outline-secondary px-2" style="height: 31px; border-radius: 8px;" title="Đổi lại trạng thái học tập" onclick="window.open_study_status_picker(this, '${esc(examCode)}')"><i class="bi bi-three-dots-vertical"></i></button>
+            </div>`;
+    } else if (isAbsent) {
+        actionHtml = `
+            <div class="d-flex align-items-center gap-1">
+                <button type="button" class="btn btn-sm btn-danger fw-bold shadow-sm" style="width: 98px; height: 31px; border-radius: 8px;" onclick="window.toggle_roll_call_absent(this, '${esc(examCode)}', '${esc(rawId)}')"><i class="bi bi-person-x-fill me-1"></i>ĐÃ VẮNG</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary px-2" style="height: 31px; border-radius: 8px;" title="Nghỉ học / Bảo lưu / Chuyển điểm (lưu cố định)" onclick="window.open_study_status_picker(this, '${esc(examCode)}')"><i class="bi bi-three-dots-vertical"></i></button>
+            </div>`;
+    } else {
+        actionHtml = `
+            <div class="d-flex align-items-center gap-1">
+                <button type="button" class="btn btn-sm btn-outline-danger fw-bold" style="width: 98px; height: 31px; border-radius: 8px;" onclick="window.toggle_roll_call_absent(this, '${esc(examCode)}', '${esc(rawId)}')">Đánh Vắng</button>
+                <button type="button" class="btn btn-sm btn-outline-secondary px-2" style="height: 31px; border-radius: 8px;" title="Nghỉ học / Bảo lưu / Chuyển điểm (lưu cố định)" onclick="window.open_study_status_picker(this, '${esc(examCode)}')"><i class="bi bi-three-dots-vertical"></i></button>
+            </div>`;
+    }
+
+    const subStatusHtml = isSpecial
+        ? `<div class="mt-1 d-flex flex-wrap align-items-center gap-1">
+               <span class="badge" style="${meta.btnStyle} font-size: 0.66rem; padding: 2px 7px; border-radius: 999px;">
+                   <i class="bi ${meta.icon} me-1"></i>${meta.short} (cố định${isSub ? ' · áp dụng lần sau' : ''})
+               </span>
+               ${studyNote ? `<span class="text-white-50" style="font-size: 0.7rem; overflow-wrap: anywhere;">${esc(studyNote)}</span>` : ''}
+           </div>`
+        : '';
+
+    const innerHtml = `
+        <div style="line-height: 1.3; min-width: 0;" class="pe-2 flex-grow-1">
+            <div class="fw-bold text-white text-truncate" style="font-size: 0.95rem;">
+                <span class="text-white-50 me-2" style="font-size: 0.8rem;">#${idx}</span>${esc(fullName || 'Chưa cập nhật tên')}
+            </div>
+            <div style="font-size: 0.75rem;" class="mt-1">
+                <span class="text-info fw-bold font-monospace">${esc(rawId.toUpperCase())}</span>
+                <span class="text-white-50 mx-1">|</span>
+                <span class="text-warning fw-bold">${esc(classCode || 'Tự do')}</span>
+            </div>
+            ${subStatusHtml}
+        </div>
+        <div class="flex-shrink-0">${actionHtml}</div>`;
+
+    return { innerHtml, rowStyle };
+};
+
+window._rcUpdateCounters = function(modal) {
+    if (!modal) return;
+    const mId = modal.id;
+    const rows = Array.from(modal.querySelectorAll('.rollcall-row'));
+    let present = 0, absent = 0, special = 0;
+
+    rows.forEach(r => {
+        const isSub = r.dataset.submitted === '1';
+        const st = window._rcNormStatus(r.dataset.studyStatus);
+        const isAbs = r.dataset.absent === '1';
+        if (isSub) {
+            present++;
+        } else if (st !== 'active') {
+            special++;
+        } else if (isAbs) {
+            absent++;
+        } else {
+            present++;
+        }
+    });
+
+    const elTotal = document.getElementById(mId + '_total');
+    const elPres = document.getElementById(mId + '_present');
+    const elAbs = document.getElementById(mId + '_absent');
+    const elSpec = document.getElementById(mId + '_special');
+    if (elTotal) elTotal.innerText = rows.length;
+    if (elPres) elPres.innerText = present;
+    if (elAbs) elAbs.innerText = absent;
+    if (elSpec) elSpec.innerText = special;
+};
+
 window.open_roll_call_modal = async function(examCode) {
     if (typeof window.show_toast === 'function') {
         window.show_toast("<span class='spinner-border spinner-border-sm me-2'></span> Đang nạp danh sách điểm danh...");
     }
-    
+
     try {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-        
+        const esc = window._rcEsc;
+
         // 1. Kéo thông tin đề thi để biết lớp và sinh viên đặc cách nào được thi
         const { data: exData, error: errEx } = await clientDb
             .from('online_exams')
@@ -11778,10 +13566,10 @@ window.open_roll_call_modal = async function(examCode) {
             return alert("⚠️ Đề thi này chưa được phân công cho lớp hoặc sinh viên nào!\nThầy vui lòng bấm 'SỬA ĐỀ' để gán lớp trước khi điểm danh.");
         }
 
-        // 2. Kéo danh sách sinh viên (Bao gồm cả theo Lớp VÀ sinh viên Thi bù/Đặc cách)
+        // 2. Kéo danh sách sinh viên kèm trạng thái học tập cố định (study_status, study_note)
         const { data: allUsers, error: errSt } = await clientDb
             .from('users')
-            .select('student_id, full_name, class_code, role')
+            .select('student_id, full_name, class_code, role, study_status, study_note, study_status_at')
             .neq('role', 'admin')
             .neq('role', 'all');
         if (errSt) throw errSt;
@@ -11811,13 +13599,13 @@ window.open_roll_call_modal = async function(examCode) {
                 submittedIds.add(sid);
             }
         });
-        
+
         // 4. DỰNG GIAO DIỆN BẢNG ĐIỂM DANH
         let modalId = 'roll_call_modal_' + examCode;
         let existingModal = document.getElementById(modalId);
         if (existingModal) existingModal.remove();
 
-        // Sắp xếp danh sách theo Tên (A-Z chuẩn tiếng Việt)
+        // Sắp xếp danh sách theo Tên (A-Z chuẩn tiếng Việt — giữ nguyên thứ tự đối chiếu danh sách gốc)
         students.sort((a, b) => {
             let nameA = (a.full_name || "").trim().split(' ').pop().toLowerCase();
             let nameB = (b.full_name || "").trim().split(' ').pop().toLowerCase();
@@ -11826,53 +13614,60 @@ window.open_roll_call_modal = async function(examCode) {
 
         let listHtml = '';
         let absentCount = 0;
+        let specialCount = 0;
+        let presentCount = 0;
 
         students.forEach((st, idx) => {
-            let rawId = String(st.student_id || '').trim();
+            let dbId = String(st.student_id || '');
+            let rawId = dbId.trim();
             let sId = rawId.toLowerCase();
-            let safeName = (st.full_name || rawId).replace(/'/g, "\\'");
             let isAbsent = absentIds.has(sId);
             let isSub = submittedIds.has(sId);
-            if (isAbsent) absentCount++;
+            let studyStatus = window._rcNormStatus(st.study_status);
+            let studyNote = String(st.study_note || '').trim();
+            let stMeta = window._STUDY_STATUS_META[studyStatus];
 
-            let searchKey = `${st.full_name || ''} ${rawId} ${st.class_code || ''}`
+            if (isSub) {
+                presentCount++;
+            } else if (studyStatus !== 'active') {
+                specialCount++;
+            } else if (isAbsent) {
+                absentCount++;
+            } else {
+                presentCount++;
+            }
+
+            let searchKey = `${st.full_name || ''} ${rawId} ${st.class_code || ''} ${studyStatus !== 'active' ? stMeta.label : ''} ${studyNote}`
                 .toLowerCase()
                 .normalize('NFD')
-                .replace(/[\u0300-\u036f]/g, '');
+                .replace(/[\u0300-\u036f]/g, '')
+                .replace(/đ/g, 'd');
 
-            let btnHtml = '';
-            if (isSub) {
-                btnHtml = `<span class="badge bg-success py-2 px-3" style="width: 110px;"><i class="bi bi-check2-all"></i> Đã nộp</span>`;
-            } else if (isAbsent) {
-                btnHtml = `<button class="btn btn-sm btn-danger fw-bold shadow-sm" style="width: 110px; border-radius: 8px;" onclick="window.toggle_roll_call_absent(this, '${examCode}', '${rawId}', '${safeName}')"><i class="bi bi-person-x-fill me-1"></i>ĐÃ VẮNG</button>`;
-            } else {
-                btnHtml = `<button class="btn btn-sm btn-outline-danger fw-bold" style="width: 110px; border-radius: 8px;" onclick="window.toggle_roll_call_absent(this, '${examCode}', '${rawId}', '${safeName}')">Đánh Vắng</button>`;
-            }
-                
-            let rowOpacity = isAbsent ? '0.45' : '1';
-            let rowBorder = isAbsent ? 'border: 1px solid rgba(239,68,68,0.5); background: rgba(239,68,68,0.08);' : 'border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.04);';
-            
+            const { innerHtml, rowStyle } = window._rcBuildRowInnerAndStyle(
+                examCode, idx + 1, rawId, st.full_name || '', st.class_code || '',
+                isSub, isAbsent, studyStatus, studyNote
+            );
+
             listHtml += `
-            <div class="d-flex justify-content-between align-items-center p-2 px-3 mb-2 rounded-3 rollcall-row" data-search="${searchKey}" data-absent="${isAbsent ? '1' : '0'}" style="${rowBorder} opacity: ${rowOpacity}; transition: 0.2s;">
-                <div style="line-height: 1.3; min-width: 0;" class="pe-2">
-                    <div class="fw-bold text-white text-truncate" style="font-size: 0.95rem;">
-                        <span class="text-white-50 me-2" style="font-size: 0.8rem;">#${idx + 1}</span>${st.full_name || 'Chưa cập nhật tên'}
-                    </div>
-                    <div style="font-size: 0.75rem;" class="mt-1">
-                        <span class="text-info fw-bold font-monospace">${rawId.toUpperCase()}</span>
-                        <span class="text-white-50 mx-1">|</span>
-                        <span class="text-warning fw-bold">${st.class_code || 'Tự do'}</span>
-                    </div>
-                </div>
-                <div class="flex-shrink-0">${btnHtml}</div>
+            <div class="d-flex justify-content-between align-items-center p-2 px-3 mb-2 rounded-3 rollcall-row"
+                 data-search="${esc(searchKey)}"
+                 data-idx="${idx + 1}"
+                 data-db-id="${esc(dbId)}"
+                 data-student-id="${esc(rawId)}"
+                 data-student-name="${esc(st.full_name || rawId)}"
+                 data-class-code="${esc(st.class_code || '')}"
+                 data-submitted="${isSub ? '1' : '0'}"
+                 data-absent="${(!isSub && studyStatus === 'active' && isAbsent) ? '1' : '0'}"
+                 data-study-status="${esc(studyStatus)}"
+                 data-study-note="${esc(studyNote)}"
+                 style="${rowStyle}">
+                ${innerHtml}
             </div>`;
         });
 
         if (students.length === 0) {
-            listHtml = `<div class="text-center p-5 text-white-50"><i class="bi bi-inbox fs-1 d-block mb-2"></i>Không có sinh viên nào thuộc đối tượng: ${tokensUpper.join(', ')}</div>`;
+            listHtml = `<div class="text-center p-5 text-white-50"><i class="bi bi-inbox fs-1 d-block mb-2"></i>Không có sinh viên nào thuộc đối tượng: ${esc(tokensUpper.join(', '))}</div>`;
         }
-
-        let presentCount = students.length - absentCount;
 
         let modalHtml = `
         <style>
@@ -11883,7 +13678,6 @@ window.open_roll_call_modal = async function(examCode) {
                 -webkit-overflow-scrolling: touch !important;
             }
             #${modalId}::-webkit-scrollbar, #${modalId} *::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
-            
             .custom-scrollbar {
                 min-height: 0 !important;
                 overscroll-behavior-y: contain !important;
@@ -11903,7 +13697,7 @@ window.open_roll_call_modal = async function(examCode) {
                     </button>
                     <div class="text-truncate">
                         <h6 class="fw-bold text-info mb-0 text-uppercase"><i class="bi bi-clipboard-check me-2"></i>SỔ ĐIỂM DANH PHÒNG THI</h6>
-                        <div class="text-white-50 small text-truncate">Đề: <span class="text-warning fw-bold">${exData.exam_name}</span></div>
+                        <div class="text-white-50 small text-truncate">Đề: <span class="text-warning fw-bold">${esc(exData.exam_name)}</span></div>
                     </div>
                 </div>
                 <button class="btn btn-success fw-bold px-3 py-2 shadow-sm flex-shrink-0" style="border-radius: 10px; font-size: 0.85rem;" onclick="document.getElementById('${modalId}').remove()">
@@ -11914,14 +13708,15 @@ window.open_roll_call_modal = async function(examCode) {
             <!-- THANH TÌM KIẾM & THỐNG KÊ SĨ SỐ -->
             <div class="p-2 px-3 border-bottom border-secondary bg-dark flex-shrink-0">
                 <div class="mx-auto d-flex flex-wrap justify-content-between align-items-center gap-2" style="max-width: 800px;">
-                    <div class="position-relative flex-grow-1">
+                    <div class="position-relative flex-grow-1" style="min-width: 190px;">
                         <i class="bi bi-search position-absolute top-50 translate-middle-y text-white-50" style="left: 12px; font-size: 0.85rem;"></i>
-                        <input type="text" class="form-control form-control-sm bg-secondary bg-opacity-10 text-white border-secondary ps-4" style="border-radius: 8px; height: 36px;" placeholder="Tìm nhanh tên hoặc mã sinh viên..." oninput="window.filter_roll_call_list('${modalId}', this.value)">
+                        <input type="text" class="form-control form-control-sm bg-secondary bg-opacity-10 text-white border-secondary ps-4" style="border-radius: 8px; height: 36px;" placeholder="Tìm tên, mã SV, hoặc 'nghi hoc', 'bao luu'..." oninput="window.filter_roll_call_list('${modalId}', this.value)">
                     </div>
-                    <div class="d-flex gap-2 align-items-center" style="font-size: 0.8rem;">
+                    <div class="d-flex flex-wrap gap-1 align-items-center" style="font-size: 0.76rem;">
                         <span class="badge bg-secondary py-2 px-2">Tổng: <b id="${modalId}_total">${students.length}</b></span>
                         <span class="badge bg-success py-2 px-2">Có mặt: <b id="${modalId}_present">${presentCount}</b></span>
                         <span class="badge bg-danger py-2 px-2">Vắng: <b id="${modalId}_absent">${absentCount}</b></span>
+                        <span class="badge py-2 px-2" style="background:#475569;color:#e2e8f0;border:1px solid rgba(148,163,184,0.4);">Nghỉ/BL/CĐ: <b id="${modalId}_special">${specialCount}</b></span>
                     </div>
                 </div>
             </div>
@@ -11958,7 +13753,6 @@ window.filter_roll_call_list = function(modalId, keyword) {
     let rows = container.querySelectorAll('.rollcall-row');
 
     rows.forEach(row => {
-        // Quét cả data-search lẫn toàn bộ chữ hiển thị trong dòng (Tên, Mã SV, Lớp)
         let rowText = cleanVN((row.getAttribute('data-search') || '') + ' ' + (row.innerText || row.textContent || ''));
         if (kw === '' || rowText.includes(kw)) {
             row.classList.remove('d-none');
@@ -11970,7 +13764,290 @@ window.filter_roll_call_list = function(modalId, keyword) {
     });
 };
 
-// Hàm Bật/Tắt trạng thái Vắng thi (Score = -1) trực tiếp trong Sổ điểm danh
+// Bảng chọn trạng thái học tập cố định (Super App Tràn Viền - lưu trực tiếp lên public.users)
+window.open_study_status_picker = function(triggerBtn, examCode) {
+    const row = triggerBtn.closest('.rollcall-row');
+    if (!row) return;
+
+    const esc = window._rcEsc;
+    const modal = row.closest('[id^="roll_call_modal_"]');
+    const dbId = row.dataset.dbId || row.dataset.studentId || '';
+    const studentId = row.dataset.studentId || '';
+    const studentName = row.dataset.studentName || studentId;
+    const studentClass = row.dataset.classCode || '';
+    const currentStatus = window._rcNormStatus(row.dataset.studyStatus);
+    const currentNote = row.dataset.studyNote || '';
+
+    const oldPicker = document.getElementById('rc_study_status_picker');
+    if (oldPicker) oldPicker.remove();
+
+    window._rcActivePickerRow = row;
+    window._rcActivePickerExamCode = examCode;
+    window._rcActivePickerModal = modal;
+    window._rcSelectedStatus = currentStatus;
+
+    const options = [
+        { key: 'active', title: 'Đang học (bình thường)', desc: 'Đi thi và điểm danh bình thường', color: '#34d399', border: 'rgba(16,185,129,0.55)', bg: 'rgba(16,185,129,0.12)', icon: 'bi-person-check-fill' },
+        { key: 'dropped', title: 'Nghỉ học (cố định)', desc: 'Tự hiện sẵn "Nghỉ học" ở mọi phòng thi sau', color: '#fca5a5', border: 'rgba(248,113,113,0.55)', bg: 'rgba(100,116,139,0.18)', icon: 'bi-person-slash' },
+        { key: 'reserved', title: 'Bảo lưu (cố định)', desc: 'Tự hiện sẵn "Bảo lưu" ở mọi phòng thi sau', color: '#7dd3fc', border: 'rgba(56,189,248,0.55)', bg: 'rgba(14,165,233,0.14)', icon: 'bi-pause-circle-fill' },
+        { key: 'credit_transfer', title: 'Chuyển điểm (cố định)', desc: 'Tự hiện sẵn "Chuyển điểm" ở mọi phòng thi sau', color: '#e9d5ff', border: 'rgba(192,132,252,0.55)', bg: 'rgba(168,85,247,0.14)', icon: 'bi-arrow-left-right' }
+    ];
+
+    const optHtml = options.map(o => `
+        <button type="button" class="w-100 text-start p-3 rounded-3 mb-2 rc-status-opt" data-status="${o.key}"
+            style="border: 1.5px solid ${currentStatus === o.key ? o.border : '#2b3035'}; background: ${currentStatus === o.key ? o.bg : '#1a1d20'}; color: #fff; transition: 0.15s;"
+            onclick="window._rcPickStatusOption('${o.key}')">
+            <div class="d-flex align-items-center justify-content-between gap-2">
+                <div style="min-width: 0;">
+                    <div class="fw-bold" style="color: ${o.color}; font-size: 0.95rem;"><i class="bi ${o.icon} me-2"></i>${o.title}</div>
+                    <div class="text-white-50 mt-1" style="font-size: 0.78rem; padding-left: 1.5rem;">${o.desc}</div>
+                </div>
+                <i class="bi ${currentStatus === o.key ? 'bi-check-circle-fill text-info' : 'bi-circle text-white-50'} fs-5 flex-shrink-0 rc-opt-check"></i>
+            </div>
+        </button>`).join('');
+
+    const pickerHtml = `
+    <div id="rc_study_status_picker" class="position-fixed top-0 start-0 w-100 h-100 d-flex flex-column animate__animated animate__fadeInUp" style="background: #212529; z-index: 100005; overflow: hidden; height: 100dvh; max-height: 100dvh;">
+        <style>
+            @media (max-width: 767.98px) {
+                #rc_study_status_picker .mobile-px-half { padding-left: 0.5px !important; padding-right: 0.5px !important; }
+                #rc_study_status_picker .mobile-margin-0 { margin-left: 0 !important; margin-right: 0 !important; }
+            }
+            #rc_study_status_picker .unified-input {
+                padding: 10px 15px !important;
+                border-radius: 12px !important;
+                font-size: 0.95rem !important;
+                height: 48px !important;
+                line-height: 1.5 !important;
+                box-shadow: 0 2px 5px rgba(0,0,0,0.1) !important;
+                background: #1a1d20 !important;
+                border: 1px solid #2b3035 !important;
+                color: #fff !important;
+            }
+            #rc_study_status_picker .unified-input:focus { border-color: #0ea5e9 !important; box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.15) !important; outline: none; }
+            #rc_study_status_picker .dark-label { font-size: 0.75rem; font-weight: 700; color: #adb5bd; margin-bottom: 4px; letter-spacing: 0.5px; }
+            #rc_study_status_picker, #rc_study_status_picker * {
+                scrollbar-width: none !important;
+                -ms-overflow-style: none !important;
+                -webkit-overflow-scrolling: touch !important;
+            }
+            #rc_study_status_picker::-webkit-scrollbar, #rc_study_status_picker *::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
+            #rc_study_status_picker .custom-scrollbar {
+                min-height: 0 !important;
+                overscroll-behavior-y: contain !important;
+                touch-action: pan-y !important;
+            }
+            #rc_study_status_picker .rc-status-opt { touch-action: pan-y manipulation !important; }
+        </style>
+
+        <!-- HEADER TIÊU CHUẨN -->
+        <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark flex-shrink-0" style="margin-left: -0.5px; margin-right: -0.5px;">
+            <button type="button" class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 shadow-none bg-transparent border-0" onclick="document.getElementById('rc_study_status_picker').remove()">
+                <i class="bi bi-chevron-left fs-4"></i><span class="ms-1">Thoát</span>
+            </button>
+            <h6 class="text-white fw-bold mb-0 text-center flex-grow-1 text-truncate px-2 text-uppercase" style="font-size: 1rem; letter-spacing: 0.5px;">
+                TRẠNG THÁI HỌC TẬP CỐ ĐỊNH
+            </h6>
+            <div style="width: 64px;"></div>
+        </div>
+
+        <!-- BODY TRƯỢT TỰ DO -->
+        <div class="flex-grow-1 overflow-auto custom-scrollbar p-0 p-md-3">
+            <div class="mx-auto w-100 mobile-px-half py-2 py-md-0" style="max-width: 680px;">
+                <div class="rounded-4 p-3 mb-2 mb-md-3 border border-secondary border-opacity-50 mobile-margin-0" style="background: rgba(0,0,0,0.15);">
+                    <div class="dark-label text-uppercase">Sinh viên</div>
+                    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mt-1">
+                        <div class="fw-bold text-white" style="font-size: 1.05rem;">${esc(studentName)}</div>
+                        <div class="d-flex align-items-center gap-1">
+                            <span class="badge bg-info bg-opacity-25 text-info font-monospace border border-info border-opacity-50 px-2 py-1">${esc(studentId.toUpperCase())}</span>
+                            <span class="badge bg-warning bg-opacity-25 text-warning border border-warning border-opacity-50 px-2 py-1">${esc(studentClass || 'Tự do')}</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="rounded-4 p-3 mb-2 mb-md-3 border border-secondary border-opacity-50 mobile-margin-0" style="background: rgba(0,0,0,0.15);">
+                    <div class="dark-label text-uppercase mb-2">1. Chọn trạng thái học tập cố định</div>
+                    <div class="mobile-margin-0">
+                        ${optHtml}
+                    </div>
+                </div>
+
+                <div class="rounded-4 p-3 mb-3 border border-secondary border-opacity-50 mobile-margin-0" style="background: rgba(0,0,0,0.15);">
+                    <label for="rc_study_note_input" class="dark-label text-uppercase d-block">2. Ghi chú ngắn (tùy chọn)</label>
+                    <input type="text" id="rc_study_note_input" class="form-control unified-input" value="${esc(currentNote)}" placeholder="VD: Bảo lưu HK1, chuyển điểm đợt 1...">
+                    <div class="text-white-50 mt-2" style="font-size: 0.75rem;">
+                        Nếu chọn lại <b>Đang học (bình thường)</b>, ghi chú sẽ tự động xóa khi lưu.
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- FOOTER CHỐT ĐÁY -->
+        <div class="border-top border-secondary bg-dark flex-shrink-0 d-flex w-100 mt-auto">
+            <button type="button" class="btn fw-bold py-3 flex-grow-1 text-danger bg-transparent border-0 border-end border-secondary" style="border-radius: 0;" onclick="document.getElementById('rc_study_status_picker').remove()">
+                <i class="bi bi-x-lg me-1"></i> HỦY BỎ
+            </button>
+            <button type="button" id="rc_btn_save_study_status" class="btn fw-bold py-3 flex-grow-1 text-info bg-transparent border-0" style="border-radius: 0;" onclick="window.save_student_study_status()">
+                <i class="bi bi-check-circle-fill me-1"></i> LƯU TRẠNG THÁI
+            </button>
+        </div>
+    </div>`;
+
+    document.body.insertAdjacentHTML('beforeend', pickerHtml);
+    window._rcActivePickerDbId = dbId;
+};
+
+window._rcPickStatusOption = function(statusKey) {
+    window._rcSelectedStatus = statusKey;
+    const styleMap = {
+        active: { border: 'rgba(16,185,129,0.55)', bg: 'rgba(16,185,129,0.12)' },
+        dropped: { border: 'rgba(248,113,113,0.55)', bg: 'rgba(100,116,139,0.18)' },
+        reserved: { border: 'rgba(56,189,248,0.55)', bg: 'rgba(14,165,233,0.14)' },
+        credit_transfer: { border: 'rgba(192,132,252,0.55)', bg: 'rgba(168,85,247,0.14)' }
+    };
+    document.querySelectorAll('#rc_study_status_picker .rc-status-opt').forEach(btn => {
+        const k = btn.dataset.status;
+        const icon = btn.querySelector('.rc-opt-check');
+        if (k === statusKey) {
+            btn.style.borderColor = styleMap[k].border;
+            btn.style.background = styleMap[k].bg;
+            if (icon) icon.className = 'bi bi-check-circle-fill text-info fs-5 rc-opt-check';
+        } else {
+            btn.style.borderColor = '#2b3035';
+            btn.style.background = '#1a1d20';
+            if (icon) icon.className = 'bi bi-circle text-white-50 fs-5 rc-opt-check';
+        }
+    });
+};
+
+window.save_student_study_status = async function() {
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    const row = window._rcActivePickerRow;
+    const examCode = window._rcActivePickerExamCode;
+    const modal = window._rcActivePickerModal;
+    const dbId = window._rcActivePickerDbId;
+    const newStatus = window._rcNormStatus(window._rcSelectedStatus);
+    const noteEl = document.getElementById('rc_study_note_input');
+    const cleanNote = newStatus === 'active' ? '' : String(noteEl?.value || '').trim();
+    const saveBtn = document.getElementById('rc_btn_save_study_status');
+
+    if (!row || !dbId) return;
+    if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span>Đang lưu...`;
+    }
+
+    try {
+        const payload = {
+            study_status: newStatus,
+            study_note: cleanNote,
+            study_status_at: newStatus === 'active' ? null : new Date().toISOString()
+        };
+
+        const { data: updatedRows, error } = await clientDb
+            .from('users')
+            .update(payload)
+            .eq('student_id', dbId)
+            .select('student_id');
+        if (error) throw error;
+        if (!updatedRows || updatedRows.length === 0) {
+            throw new Error('Không cập nhật được dòng sinh viên trên bảng users (kiểm tra quyền RLS hoặc student_id).');
+        }
+
+        // Nếu đang bị đánh vắng tạm (-1) ở ĐỀ HIỆN TẠI và chuyển sang Nghỉ/Bảo lưu/Chuyển điểm -> gỡ -1 qua RPC quản trị
+        const isSub = row.dataset.submitted === '1';
+        let isAbsent = row.dataset.absent === '1';
+        const rawId = row.dataset.studentId || dbId.trim();
+        let clearAbsWarn = '';
+
+        if (!isSub && newStatus !== 'active' && isAbsent) {
+            const actorId = typeof window._rcGetActorId === 'function' ? window._rcGetActorId() : '';
+            if (!actorId) {
+                clearAbsWarn = ' (chưa xác định mã Admin để gỡ dòng Vắng -1 của đề hiện tại)';
+            } else {
+                const { data: clrRes, error: clrErr } = await clientDb.rpc('admin_clear_absent_mark', {
+                    p_exam_code: examCode,
+                    p_student_id: rawId,
+                    p_actor_id: actorId
+                });
+                if (clrErr || !clrRes?.success) {
+                    clearAbsWarn = ` (chưa gỡ được Vắng -1: ${clrErr?.message || clrRes?.message || 'lỗi không xác định'})`;
+                } else {
+                    isAbsent = false;
+                }
+            }
+        }
+
+        // Cập nhật giao diện dòng ngay tại chỗ (giữ nguyên vị trí cuộn)
+        row.dataset.studyStatus = newStatus;
+        row.dataset.studyNote = cleanNote;
+        row.dataset.absent = (!isSub && newStatus === 'active' && isAbsent) ? '1' : '0';
+
+        const meta = window._STUDY_STATUS_META[newStatus];
+        const newSearchKey = `${row.dataset.studentName || ''} ${rawId} ${row.dataset.classCode || ''} ${newStatus !== 'active' ? meta.label : ''} ${cleanNote}`
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/đ/g, 'd');
+        row.setAttribute('data-search', newSearchKey);
+
+        const { innerHtml, rowStyle } = window._rcBuildRowInnerAndStyle(
+            examCode,
+            row.dataset.idx || '',
+            rawId,
+            row.dataset.studentName || '',
+            row.dataset.classCode || '',
+            isSub,
+            isAbsent,
+            newStatus,
+            cleanNote
+        );
+        row.innerHTML = innerHtml;
+        row.setAttribute('style', rowStyle);
+
+        window._rcUpdateCounters(modal);
+
+        const picker = document.getElementById('rc_study_status_picker');
+        if (picker) picker.remove();
+
+        if (typeof window.show_toast === 'function') {
+            window.show_toast(
+                newStatus === 'active'
+                    ? `✅ Đã khôi phục ${row.dataset.studentName} → Đang học`
+                    : `✅ Đã lưu cố định: ${row.dataset.studentName} → ${meta.label} (tự hiện ở mọi phòng thi sau)${clearAbsWarn}`,
+                Boolean(clearAbsWarn)
+            );
+        }
+    } catch (err) {
+        console.error('Lỗi lưu trạng thái học tập:', err);
+        if (typeof window.show_toast === 'function') {
+            window.show_toast('❌ Lỗi lưu trạng thái: ' + err.message, true);
+        } else {
+            alert('Lỗi lưu trạng thái: ' + err.message);
+        }
+        if (saveBtn) {
+            saveBtn.disabled = false;
+            saveBtn.innerHTML = `<i class="bi bi-check-circle-fill me-1"></i> LƯU TRẠNG THÁI`;
+        }
+    }
+};
+
+// Lấy mã tài khoản Admin/cán bộ đang đăng nhập để truyền vào RPC quản trị (app.admin_override)
+window._rcGetActorId = function() {
+    // Nếu js_shared.js dùng tên biến khác khi gọi admin_update_exam_score, thay vào dòng đầu bên dưới
+    const candidates = [
+        typeof currentUser !== 'undefined' ? currentUser?.student_id : '',
+        typeof window.currentUser !== 'undefined' ? window.currentUser?.student_id : '',
+        typeof window.current_user !== 'undefined' ? window.current_user?.student_id : '',
+        typeof window.userData !== 'undefined' ? window.userData?.student_id : ''
+    ];
+    for (const c of candidates) {
+        if (c && String(c).trim()) return String(c).trim();
+    }
+    return '';
+};
+
+// Hàm Bật/Tắt trạng thái Vắng thi tạm thời (Score = -1) qua RPC quản trị (an toàn cả khi bài đã khóa)
 window.toggle_roll_call_absent = async function(btn, examCode, rawStudentId, studentName = '') {
     const clientDb = typeof db !== 'undefined' ? db : window._supabase;
     let row = btn.closest('.rollcall-row');
@@ -11982,33 +14059,42 @@ window.toggle_roll_call_absent = async function(btn, examCode, rawStudentId, stu
     btn.innerHTML = `<span class="spinner-border spinner-border-sm"></span>`;
 
     try {
+        const actorId = window._rcGetActorId();
+        if (!actorId) {
+            throw new Error('Không tìm thấy student_id của tài khoản Admin đang đăng nhập để xác thực RPC (kiểm tra lại window._rcGetActorId).');
+        }
+
         if (!isCurrentlyAbsent) {
-            // ĐÁNH VẮNG: Ghi điểm -1 và is_submitted = true để khóa cửa phòng thi
+            // Kiểm tra xem có vô tình ghi đè lên điểm thi thật (>= 0) đã khóa hay không
             const { data: existing } = await clientDb
                 .from('exam_results')
-                .select('student_id')
+                .select('student_id, score, is_submitted, client_status')
                 .eq('exam_code', examCode)
                 .ilike('student_id', rawStudentId);
 
             if (existing && existing.length > 0) {
-                const { error } = await clientDb
-                    .from('exam_results')
-                    .update({ score: -1, is_submitted: true, client_status: 'VẮNG THI' })
-                    .eq('exam_code', examCode)
-                    .ilike('student_id', rawStudentId);
-                if (error) throw error;
-            } else {
-                const { error } = await clientDb
-                    .from('exam_results')
-                    .insert([{
-                        exam_code: examCode,
-                        student_id: rawStudentId,
-                        score: -1,
-                        is_submitted: true,
-                        client_status: 'VẮNG THI',
-                        submitted_at: new Date().toISOString()
-                    }]);
-                if (error) throw error;
+                const rec = existing[0];
+                const curScore = Number(rec.score);
+                if (rec.is_submitted === true && rec.score !== null && !isNaN(curScore) && curScore >= 0) {
+                    const displayName = studentName || row?.dataset?.studentName || rawStudentId;
+                    const ok = confirm(`⚠️ Sinh viên ${displayName} (${rawStudentId}) hiện đang có kết quả đã khóa (${rec.client_status || 'Đã nộp'}, điểm: ${curScore}).\n\nChắc chắn chuyển thành VẮNG THI (-1)?`);
+                    if (!ok) {
+                        btn.innerHTML = oldHtml;
+                        return;
+                    }
+                }
+            }
+
+            // ĐÁNH VẮNG qua RPC sẵn có admin_update_exam_score (tự bật app.admin_override & xử lý cả INSERT/UPDATE)
+            const { data: rpcRes, error: rpcErr } = await clientDb.rpc('admin_update_exam_score', {
+                p_exam_code: examCode,
+                p_student_id: rawStudentId,
+                p_new_score: -1,
+                p_actor_id: actorId
+            });
+            if (rpcErr) throw rpcErr;
+            if (!rpcRes || rpcRes.success !== true) {
+                throw new Error(rpcRes?.message || 'Không thể đánh vắng sinh viên này.');
             }
 
             if (row) {
@@ -12020,14 +14106,16 @@ window.toggle_roll_call_absent = async function(btn, examCode, rawStudentId, stu
             btn.className = 'btn btn-sm btn-danger fw-bold shadow-sm';
             btn.innerHTML = `<i class="bi bi-person-x-fill me-1"></i>ĐÃ VẮNG`;
         } else {
-            // HỦY VẮNG: Xóa dòng đánh vắng (-1) để mở cửa cho sinh viên vào thi
-            const { error } = await clientDb
-                .from('exam_results')
-                .delete()
-                .eq('exam_code', examCode)
-                .ilike('student_id', rawStudentId)
-                .eq('score', -1);
-            if (error) throw error;
+            // HỦY VẮNG qua RPC admin_clear_absent_mark (chỉ xóa dòng score = -1)
+            const { data: rpcRes, error: rpcErr } = await clientDb.rpc('admin_clear_absent_mark', {
+                p_exam_code: examCode,
+                p_student_id: rawStudentId,
+                p_actor_id: actorId
+            });
+            if (rpcErr) throw rpcErr;
+            if (!rpcRes || rpcRes.success !== true) {
+                throw new Error(rpcRes?.message || 'Không thể hủy đánh vắng sinh viên này.');
+            }
 
             if (row) {
                 row.setAttribute('data-absent', '0');
@@ -12039,76 +14127,17 @@ window.toggle_roll_call_absent = async function(btn, examCode, rawStudentId, stu
             btn.innerHTML = `Đánh Vắng`;
         }
 
-        // Cập nhật lại bộ đếm Có mặt / Vắng trên Header của Sổ điểm danh
-        if (modal) {
-            let mId = modal.id;
-            let totalRows = modal.querySelectorAll('.rollcall-row').length;
-            let absRows = modal.querySelectorAll('.rollcall-row[data-absent="1"]').length;
-            let elPres = document.getElementById(mId + '_present');
-            let elAbs = document.getElementById(mId + '_absent');
-            if (elPres) elPres.innerText = totalRows - absRows;
-            if (elAbs) elAbs.innerText = absRows;
-        }
+        // Cập nhật lại đủ 4 bộ đếm (Tổng / Có mặt / Vắng / Nghỉ-BL-CĐ)
+        window._rcUpdateCounters(modal);
     } catch (err) {
         console.error("Lỗi cập nhật điểm danh:", err);
         btn.innerHTML = oldHtml;
+        const msg = String(err?.message || err || '');
         if (typeof window.show_toast === 'function') {
-            window.show_toast("❌ Lỗi điểm danh: " + err.message, true);
-        }
-    } finally {
-        btn.disabled = false;
-    }
-};
-
-// =========================================================================
-// 🔄 XỬ LÝ 1 CHẠM: ĐÁNH VẮNG / HỦY VẮNG NGAY TRONG BẢNG (ĐỒNG BỘ KÉP)
-// =========================================================================
-window.toggle_roll_call_absent = async function(btn, examCode, sId) {
-    let isCurrentlyAbsent = btn.classList.contains('btn-danger');
-    let originalHtml = btn.innerHTML;
-    let row = btn.closest('.rollcall-row');
-    
-    btn.disabled = true;
-    btn.innerHTML = `<span class="spinner-border spinner-border-sm"></span>`;
-
-    try {
-        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-        
-        // 1. Luôn xóa rác cũ ở bảng điểm (né lỗi 400)
-        await clientDb.from('exam_results').delete().eq('exam_code', examCode).eq('student_id', sId);
-        
-        // 2. Kéo danh sách vắng hiện tại về để xử lý
-        const { data: exData } = await clientDb.from('online_exams').select('absent_list').eq('exam_code', examCode).single();
-        let currentList = (exData && exData.absent_list) ? exData.absent_list.split(',').map(s => s.trim()).filter(Boolean) : [];
-
-        if (!isCurrentlyAbsent) {
-            // LỆNH ĐÁNH VẮNG
-            const { error } = await clientDb.from('exam_results').insert([{ exam_code: examCode, student_id: sId, score: -1, is_submitted: true }]);
-            if (error) throw error;
-            
-            // Thêm vào absent_list
-            if (!currentList.includes(sId)) {
-                currentList.push(sId);
-                await clientDb.from('online_exams').update({ absent_list: currentList.join(',') }).eq('exam_code', examCode);
-            }
-            
-            btn.className = 'btn btn-sm btn-danger fw-bold shadow-sm';
-            btn.innerHTML = '<i class="bi bi-person-x-fill"></i> ĐÃ VẮNG';
-            row.style.opacity = '0.4';
+            window.show_toast("❌ Lỗi điểm danh: " + msg, true);
         } else {
-            // LỆNH HỦY VẮNG
-            // Bỏ khỏi absent_list
-            currentList = currentList.filter(id => id !== sId);
-            await clientDb.from('online_exams').update({ absent_list: currentList.join(',') }).eq('exam_code', examCode);
-            
-            btn.className = 'btn btn-sm btn-outline-danger fw-bold';
-            btn.innerHTML = 'Đánh Vắng';
-            row.style.opacity = '1';
+            alert("❌ Lỗi điểm danh: " + msg);
         }
-    } catch (err) {
-        console.error(err);
-        alert("Lỗi kết nối: " + err.message);
-        btn.innerHTML = originalHtml;
     } finally {
         btn.disabled = false;
     }
@@ -15865,3 +17894,2104 @@ window.save_paper_grade_to_supabase = async function() {
         window.show_toast("❌ Lỗi lưu điểm: " + e.message, true);
     }
 };
+
+
+// =========================================================================
+// 🧩 HỆ THỐNG PHÂN QUYỀN 2 MỨC: LỚP ↔ MÔN HỌC & MA TRẬN RBAC (LỚP × MÔN)
+// =========================================================================
+(function initTwoTierClassSubjectRBAC() {
+    if (window._twoTierRbacLoaded) return;
+    window._twoTierRbacLoaded = true;
+
+    const getDb = () => (typeof db !== 'undefined' ? db : window._supabase);
+    const normKey = (v) => String(v || '').trim().toUpperCase();
+    const escHtml = (s) => String(s ?? '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+    // Kho đệm toàn cục: { "D23A": ["duoc_ly", "vi_sinh"], ... }
+    window._class_subjects_map = window._class_subjects_map || {};
+    window._class_subjects_loaded = false;
+
+    // ---------------------------------------------------------------------
+    // CSS DÙNG CHUNG CHO CẢ 2 MỨC & CHẾ ĐỘ LÀM MỜ VẪN TÍCH ĐƯỢC
+    // ---------------------------------------------------------------------
+    if (!document.getElementById('two_tier_rbac_styles')) {
+        const styleEl = document.createElement('style');
+        styleEl.id = 'two_tier_rbac_styles';
+        styleEl.textContent = `
+            /* Mức 1: Nút tròn viền trắng mỏng, ruột trong suốt, chỉ icon nét thanh */
+            .btn-class-subj-circle {
+                width: 30px;
+                height: 30px;
+                padding: 0 !important;
+                border-radius: 50% !important;
+                background: transparent !important;
+                border: 1px solid rgba(255, 255, 255, 0.45) !important;
+                color: #ffffff !important;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                transition: all 0.18s ease;
+                flex-shrink: 0;
+            }
+            .btn-class-subj-circle:hover, .btn-class-subj-circle:focus {
+                border-color: #38bdf8 !important;
+                color: #38bdf8 !important;
+                background: rgba(56, 189, 248, 0.1) !important;
+                transform: scale(1.06);
+            }
+            .badge-no-subj-warn {
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                padding: 2px 8px;
+                border-radius: 999px;
+                font-size: 0.72rem;
+                font-weight: 700;
+                background: rgba(245, 158, 11, 0.15);
+                border: 1px solid rgba(245, 158, 11, 0.55);
+                color: #fbbf24;
+                white-space: nowrap;
+            }
+
+            /* Thẻ chọn (Môn hoặc Lớp) hỗ trợ Làm mờ vẫn tích được + Sáng viền vàng Ngoại lệ */
+            .smart-pick-card {
+                background: #1a1d20;
+                border: 1px solid #2b3035;
+                border-radius: 12px;
+                padding: 10px 12px;
+                cursor: pointer;
+                transition: all 0.18s ease;
+                user-select: none;
+            }
+            .smart-pick-card:hover {
+                border-color: rgba(56, 189, 248, 0.55);
+            }
+            /* Trạng thái khớp chương trình và đã tích */
+            .smart-pick-card.is-checked:not(.is-out-of-plan) {
+                background: rgba(56, 189, 248, 0.12);
+                border-color: #38bdf8;
+                box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+            }
+            /* Trạng thái Ngoài CT / Không học môn này (chưa tích) -> Làm mờ 0.45 nhưng vẫn bấm được */
+            .smart-pick-card.is-out-of-plan:not(.is-checked) {
+                opacity: 0.45;
+                background: #14171a;
+                border-style: dashed;
+                border-color: rgba(255, 255, 255, 0.22);
+            }
+            .smart-pick-card.is-out-of-plan:not(.is-checked):hover {
+                opacity: 0.78;
+                border-color: rgba(245, 158, 11, 0.6);
+            }
+            /* Khi tích chọn Ngoại lệ -> Sáng rõ 100% + Viền cảnh báo vàng */
+            .smart-pick-card.is-out-of-plan.is-checked {
+                opacity: 1 !important;
+                background: rgba(245, 158, 11, 0.13);
+                border: 1.5px solid #f59e0b !important;
+                box-shadow: 0 0 12px rgba(245, 158, 11, 0.22);
+            }
+            .pick-pill-tag {
+                font-size: 0.68rem;
+                font-weight: 700;
+                padding: 2px 7px;
+                border-radius: 999px;
+                white-space: nowrap;
+            }
+            .pick-pill-muted {
+                background: rgba(148, 163, 184, 0.14);
+                border: 1px solid rgba(148, 163, 184, 0.35);
+                color: #cbd5e1;
+            }
+            .pick-pill-exception {
+                background: rgba(245, 158, 11, 0.2);
+                border: 1px solid #f59e0b;
+                color: #fbbf24;
+            }
+
+            /* Cột lớp trong RBAC Matrix Studio */
+            .rbac-class-item {
+                background: #1a1d20;
+                border: 1px solid #2b3035;
+                border-radius: 11px;
+                padding: 9px 12px;
+                cursor: pointer;
+                transition: all 0.15s ease;
+            }
+            .rbac-class-item.active {
+                background: rgba(56, 189, 248, 0.15);
+                border-color: #38bdf8;
+            }
+        `;
+        document.head.appendChild(styleEl);
+    }
+
+    // ---------------------------------------------------------------------
+    // PHẦN 0: TIỆN ÍCH LÕI (TẢI MÔN THEO LỚP & ĐỌC DANH SÁCH MÔN HỆ THỐNG)
+    // ---------------------------------------------------------------------
+    window.get_all_system_subjects = function() {
+        const cfg = window.subjectConfig || {};
+        return Object.keys(cfg).map(key => ({
+            key,
+            name: (cfg[key] && cfg[key].name) ? cfg[key].name : key
+        }));
+    };
+
+    let _classSubjectsLoadingPromise = null;
+    let _lastClassSubjectsFetchAt = 0;
+    let _loadedForTeacherId = null;
+
+    // Tự động lấy mã định danh duy nhất của giáo viên đang đăng nhập
+    // Tự động lấy student_id / mã định danh duy nhất của giáo viên đang đăng nhập
+    window.get_current_teacher_rbac_id = async function(clientDb) {
+        if (window._overrideTeacherRbacId) return String(window._overrideTeacherRbacId).trim().toLowerCase();
+
+        const candidates = [
+            window.current_user_obj,
+            window.currentUser,
+            window.loggedInUser,
+            window.userProfile,
+            window.authUser
+        ];
+
+        for (const storage of [localStorage, sessionStorage]) {
+            for (const key of ['current_user_obj', 'current_user', 'currentUser', 'loggedInUser', 'user', 'userProfile', 'auth_user']) {
+                try {
+                    const raw = storage.getItem(key);
+                    if (raw && raw.startsWith('{')) candidates.push(JSON.parse(raw));
+                } catch (_) {}
+            }
+            // Quét dự phòng nếu web lưu object user dưới một tên key khác trong localStorage
+            try {
+                for (let i = 0; i < storage.length; i++) {
+                    const k = storage.key(i);
+                    const raw = storage.getItem(k);
+                    if (raw && raw.startsWith('{') && raw.includes('"student_id"')) {
+                        candidates.push(JSON.parse(raw));
+                    }
+                }
+            } catch (_) {}
+        }
+
+        for (const u of candidates) {
+            if (u && typeof u === 'object') {
+                const id = u.student_id || u.id || u.user_id || u.username || u.email || u.code;
+                if (id) return String(id).trim().toLowerCase();
+            }
+        }
+
+        const directId = window.current_student_id || localStorage.getItem('student_id') || sessionStorage.getItem('student_id');
+        if (directId) return String(directId).trim().toLowerCase();
+
+        try {
+            const c = clientDb || getDb();
+            if (c?.auth?.getSession) {
+                const { data } = await c.auth.getSession();
+                const authUser = data?.session?.user;
+                if (authUser) return String(authUser.id || authUser.email).trim().toLowerCase();
+            }
+        } catch (_) {}
+
+        return 'global';
+    };
+
+    window.load_class_subjects_map = async function(force = false) {
+        const clientDb = getDb();
+        const teacherId = await window.get_current_teacher_rbac_id(clientDb);
+        const switchedAccount = _loadedForTeacherId !== null && _loadedForTeacherId !== teacherId;
+
+        if (!switchedAccount && _lastClassSubjectsFetchAt > 0 && window._class_subjects_loaded && !force) {
+            setTimeout(() => window.refresh_all_class_subject_badges_in_dom?.(), 150);
+            return window._class_subjects_map;
+        }
+        if (_classSubjectsLoadingPromise && !switchedAccount) return _classSubjectsLoadingPromise;
+
+        const currentPromise = (async () => {
+            try {
+                if (!clientDb) return window._class_subjects_map;
+                const { data, error } = await clientDb
+                    .from('class_subjects')
+                    .select('class_name, subjects')
+                    .eq('teacher_id', teacherId);
+
+                if (!error && Array.isArray(data)) {
+                    const map = {};
+                    data.forEach(row => {
+                        const k = normKey(row.class_name);
+                        if (!k) return;
+                        let raw = row.subjects;
+                        if (typeof raw === 'string') {
+                            try { raw = JSON.parse(raw); } catch (_) { raw = raw.split(','); }
+                        }
+                        const arr = Array.isArray(raw) ? raw : [];
+                        map[k] = arr.map(s => String(s).trim()).filter(Boolean);
+                    });
+                    window._class_subjects_map = map;
+                    window._class_subjects_loaded = true;
+                    _loadedForTeacherId = teacherId;
+                    _lastClassSubjectsFetchAt = Date.now();
+                    window.refresh_all_class_subject_badges_in_dom();
+                    setTimeout(() => window.refresh_all_class_subject_badges_in_dom(), 150);
+                    setTimeout(() => window.refresh_all_class_subject_badges_in_dom(), 500);
+                }
+            } catch (e) {
+                console.warn('Không tải được class_subjects:', e);
+            } finally {
+                if (_classSubjectsLoadingPromise === currentPromise) {
+                    _classSubjectsLoadingPromise = null;
+                }
+            }
+            return window._class_subjects_map;
+        })();
+
+        _classSubjectsLoadingPromise = currentPromise;
+        return currentPromise;
+    };
+
+    window.get_subjects_of_class = function(className) {
+        const k = normKey(className);
+        const list = window._class_subjects_map[k];
+        return Array.isArray(list) ? list : [];
+    };
+
+    const _applyClassBadgeEl = (el, classKey) => {
+        const assigned = window.get_subjects_of_class(classKey);
+        if (assigned.length === 0) {
+            el.className = 'badge-no-subj-warn ms-2';
+            el.removeAttribute('style');
+            el.innerHTML = '⚠️ Chưa gán môn';
+        } else {
+            el.className = 'badge bg-info bg-opacity-10 text-info border border-info border-opacity-25 rounded-pill ms-2';
+            el.style.fontSize = '0.7rem';
+            el.innerHTML = `${assigned.length} môn`;
+        }
+    };
+
+    // =====================================================================
+    // PHẦN 1 (MỨC 1): CẤU HÌNH MÔN HỌC NGAY TẠI TỪNG LỚP (QUẢN LÝ LỚP)
+    // =====================================================================
+
+    /**
+     * Trả về HTML huy hiệu cảnh báo (nếu chưa gán môn) + nút tròn icon bi-journal-bookmark
+     * Gắn trực tiếp vào thanh tiêu đề của từng lớp trong Quản lý Lớp/Người dùng.
+     */
+    window.render_class_subject_header_controls = function(className) {
+        if (!_classSubjectsLoadingPromise && Date.now() - _lastClassSubjectsFetchAt > 3000) {
+            window.load_class_subjects_map(true);
+        }
+        const cleanClass = String(className || '').trim();
+        const k = normKey(cleanClass);
+        const assigned = window.get_subjects_of_class(cleanClass);
+        const warnHtml = assigned.length === 0
+            ? `<span class="badge-no-subj-warn ms-2" data-class-warn-badge="${escHtml(k)}">⚠️ Chưa gán môn</span>`
+            : `<span class="badge bg-info bg-opacity-10 text-info border border-info border-opacity-25 rounded-pill ms-2" style="font-size:0.7rem;" data-class-warn-badge="${escHtml(k)}">${assigned.length} môn</span>`;
+
+        const btnHtml = `
+            <button type="button"
+                class="btn btn-class-subj-circle ms-2"
+                title="Cấu hình môn học của lớp ${escHtml(cleanClass)}"
+                onclick="event.stopPropagation(); window.open_class_subjects_modal('${escHtml(cleanClass).replace(/'/g, "\\'")}')">
+                <i class="bi bi-journal-bookmark" style="font-size: 0.9rem;"></i>
+            </button>`;
+
+        return { warnHtml, btnHtml };
+    };
+
+    /**
+     * Cập nhật nóng huy hiệu cạnh tên lớp trên DOM sau khi lưu xong (không cần reload cả trang)
+     */
+    window.refresh_class_subject_badge_in_dom = function(className) {
+        const k = normKey(className);
+        document.querySelectorAll('[data-class-warn-badge]').forEach(el => {
+            if (normKey(el.getAttribute('data-class-warn-badge')) === k) {
+                _applyClassBadgeEl(el, k);
+            }
+        });
+    };
+
+    window.refresh_all_class_subject_badges_in_dom = function() {
+        document.querySelectorAll('[data-class-warn-badge]').forEach(el => {
+            const k = normKey(el.getAttribute('data-class-warn-badge'));
+            if (k) _applyClassBadgeEl(el, k);
+        });
+    };
+
+    /**
+     * Popup tích chọn các môn học của Lớp (Mức 1)
+     */
+    window.open_class_subjects_modal = async function(className) {
+        await window.load_class_subjects_map(true);
+        const cleanClass = String(className || '').trim();
+        const allSubjects = window.get_all_system_subjects();
+        const keyLookup = new Map(allSubjects.map(s => [s.key.trim().toLowerCase(), s.key]));
+        const currentSelected = new Set(
+            window.get_subjects_of_class(cleanClass).map(k => keyLookup.get(String(k).trim().toLowerCase()) || k)
+        );
+
+        const modalId = 'class_subjects_config_modal';
+        const old = document.getElementById(modalId);
+        if (old) old.remove();
+
+        const renderCards = (keyword = '') => {
+            const kw = keyword.trim().toLowerCase();
+            const filtered = allSubjects.filter(s =>
+                !kw || s.name.toLowerCase().includes(kw) || s.key.toLowerCase().includes(kw)
+            );
+            if (filtered.length === 0) {
+                return `<div class="text-center text-white-50 py-4 small">Không tìm thấy môn học phù hợp.</div>`;
+            }
+            return filtered.map(s => {
+                const checked = currentSelected.has(s.key);
+                return `
+                <label class="smart-pick-card d-flex align-items-center gap-2 mb-2 ${checked ? 'is-checked' : ''}" data-subj-key="${escHtml(s.key)}">
+                    <input type="checkbox" class="form-check-input m-0 flex-shrink-0 class-subj-chk"
+                        value="${escHtml(s.key)}" ${checked ? 'checked' : ''} style="width:18px; height:18px;">
+                    <div class="flex-grow-1 min-w-0">
+                        <div class="fw-bold text-white text-truncate" style="font-size:0.88rem;">${escHtml(s.name)}</div>
+                        <div class="text-white-50 font-monospace" style="font-size:0.72rem;">${escHtml(s.key)}</div>
+                    </div>
+                </label>`;
+            }).join('');
+        };
+
+        const html = `
+        <div id="${modalId}" class="position-fixed top-0 start-0 w-100 h-100 d-flex flex-column animate__animated animate__fadeInUp"
+             style="background:#212529; z-index:999999; height:100dvh; overflow:hidden;">
+            <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark flex-shrink-0">
+                <button type="button" class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 border-0 bg-transparent"
+                        onclick="document.getElementById('${modalId}').remove()">
+                    <i class="bi bi-chevron-left fs-4"></i><span class="ms-1">Thoát</span>
+                </button>
+                <h6 class="fw-bold text-white mb-0 text-center flex-grow-1 text-truncate text-uppercase" style="font-size:0.98rem;">
+                    <i class="bi bi-journal-bookmark text-info me-1"></i> MÔN HỌC CỦA LỚP: <span class="text-warning">${escHtml(cleanClass)}</span>
+                </h6>
+                <span id="cls_subj_count_pill" class="badge bg-info text-dark fw-bold">${currentSelected.size} môn</span>
+            </div>
+
+            <div class="p-2 p-md-3 border-bottom border-secondary bg-dark bg-opacity-50 flex-shrink-0">
+                <div class="mx-auto d-flex gap-2" style="max-width:640px;">
+                    <input type="text" id="cls_subj_search_input" class="form-control form-control-sm text-white"
+                           style="background:#121416; border:1px solid #2b3035;" placeholder="Tìm tên môn hoặc mã môn...">
+                    <button type="button" id="cls_subj_select_all_btn" class="btn btn-sm btn-outline-info text-nowrap">Chọn hết</button>
+                    <button type="button" id="cls_subj_clear_all_btn" class="btn btn-sm btn-outline-secondary text-nowrap">Bỏ hết</button>
+                </div>
+            </div>
+
+            <div class="flex-grow-1 overflow-auto p-2 p-md-3" style="min-height:0;">
+                <div id="cls_subj_list_box" class="mx-auto" style="max-width:640px;">
+                    ${renderCards()}
+                </div>
+            </div>
+
+            <div class="border-top border-secondary bg-dark flex-shrink-0 d-flex w-100 mt-auto">
+                <button type="button" class="btn fw-bold py-3 flex-grow-1 text-white-50 bg-transparent border-0 border-end border-secondary"
+                        style="border-radius:0;" onclick="document.getElementById('${modalId}').remove()">
+                    HỦY BỎ
+                </button>
+                <button type="button" id="btn_save_class_subjects" class="btn fw-bold py-3 flex-grow-1 text-info bg-transparent border-0"
+                        style="border-radius:0;">
+                    <i class="bi bi-check2-circle me-2"></i>LƯU MÔN CỦA LỚP
+                </button>
+            </div>
+        </div>`;
+
+        document.body.insertAdjacentHTML('beforeend', html);
+
+        const listBox = document.getElementById('cls_subj_list_box');
+        const searchEl = document.getElementById('cls_subj_search_input');
+        const countPill = document.getElementById('cls_subj_count_pill');
+
+        const bindCheckboxEvents = () => {
+            listBox.querySelectorAll('.class-subj-chk').forEach(chk => {
+                chk.onchange = () => {
+                    if (chk.checked) currentSelected.add(chk.value);
+                    else currentSelected.delete(chk.value);
+                    chk.closest('.smart-pick-card')?.classList.toggle('is-checked', chk.checked);
+                    countPill.textContent = `${currentSelected.size} môn`;
+                };
+            });
+        };
+        bindCheckboxEvents();
+
+        searchEl.oninput = () => {
+            listBox.innerHTML = renderCards(searchEl.value);
+            bindCheckboxEvents();
+        };
+        document.getElementById('cls_subj_select_all_btn').onclick = () => {
+            allSubjects.forEach(s => currentSelected.add(s.key));
+            listBox.innerHTML = renderCards(searchEl.value);
+            bindCheckboxEvents();
+            countPill.textContent = `${currentSelected.size} môn`;
+        };
+        document.getElementById('cls_subj_clear_all_btn').onclick = () => {
+            currentSelected.clear();
+            listBox.innerHTML = renderCards(searchEl.value);
+            bindCheckboxEvents();
+            countPill.textContent = `0 môn`;
+        };
+
+        document.getElementById('btn_save_class_subjects').onclick = async function() {
+            const btn = this;
+            btn.disabled = true;
+            btn.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span>ĐANG LƯU...`;
+            try {
+                const clientDb = getDb();
+                const teacherId = await window.get_current_teacher_rbac_id(clientDb);
+                const payload = {
+                    teacher_id: teacherId,
+                    class_name: normKey(cleanClass),
+                    subjects: Array.from(currentSelected),
+                    updated_at: new Date().toISOString()
+                };
+                const { error } = await clientDb
+                    .from('class_subjects')
+                    .upsert(payload, { onConflict: 'teacher_id,class_name' });
+                if (error) throw error;
+
+                window._class_subjects_map[normKey(cleanClass)] = payload.subjects;
+                window._class_subjects_loaded = true;
+                window.refresh_class_subject_badge_in_dom(cleanClass);
+                document.getElementById(modalId)?.remove();
+                window.show_toast?.(`✅ Đã lưu ${payload.subjects.length} môn cho lớp ${cleanClass}!`);
+            } catch (err) {
+                btn.disabled = false;
+                btn.innerHTML = `<i class="bi bi-check2-circle me-2"></i>LƯU MÔN CỦA LỚP`;
+                window.show_toast?.(`❌ Lỗi lưu môn của lớp: ${err.message}`, true);
+            }
+        };
+    };
+
+    // =====================================================================
+    // PHẦN 2 (MỨC 2): MA TRẬN LỚP × MÔN TRONG RBAC STUDIO (GIẢNG VIÊN)
+    // =====================================================================
+
+    /**
+     * Mở RBAC Matrix Studio cho 1 Giảng viên
+     * @param {string} teacherId - student_id / username của giảng viên trong bảng users
+     * @param {string} teacherName - Họ tên giảng viên
+     * @param {string[]} allClasses - Danh sách toàn bộ các lớp trong hệ thống (nếu bỏ trống sẽ tự truy vấn)
+     */
+    window.open_rbac_matrix_studio = async function(teacherId, teacherName, allClasses = null) {
+        await window.load_class_subjects_map(true);
+        const clientDb = getDb();
+
+        // 1. Lấy dữ liệu phân quyền hiện tại của giảng viên (dùng select('*') khớp 19 cột thực tế)
+        const { data: teacherRow, error: tErr } = await clientDb
+            .from('users')
+            .select('*')
+            .ilike('student_id', String(teacherId).trim())
+            .maybeSingle();
+
+        if (tErr || !teacherRow) {
+            return window.show_toast?.('❌ Không tìm thấy tài khoản giảng viên trên máy chủ!', true);
+        }
+
+        // 2. Lấy danh sách toàn bộ lớp nếu chưa truyền vào
+        let classList = Array.isArray(allClasses) && allClasses.length > 0 ? allClasses : [];
+        if (classList.length === 0) {
+            const [{ data: uRows }, { data: cRows }] = await Promise.all([
+                clientDb.from('users').select('class_code').not('class_code', 'is', null),
+                clientDb.from('classes').select('class_code')
+            ]);
+            const clsSet = new Set(Object.keys(window._class_subjects_map));
+            (uRows || []).forEach(r => {
+                const c = normKey(r.class_code);
+                if (c) clsSet.add(c);
+            });
+            (cRows || []).forEach(r => {
+                const c = normKey(r.class_code);
+                if (c) clsSet.add(c);
+            });
+            classList = Array.from(clsSet).sort();
+        } else {
+            classList = Array.from(new Set(classList.map(normKey).filter(Boolean))).sort();
+        }
+
+        // 3. Khởi tạo bản sao làm việc của ma trận { "CLASS_A": ["subj1", "subj2"] }
+        const matrixState = {};
+        const rawMatrix = teacherRow.rbac_class_subject_matrix;
+        if (rawMatrix && typeof rawMatrix === 'object' && !Array.isArray(rawMatrix)) {
+            Object.keys(rawMatrix).forEach(cls => {
+                const arr = Array.isArray(rawMatrix[cls]) ? rawMatrix[cls] : [];
+                if (arr.length > 0) matrixState[normKey(cls)] = [...new Set(arr)];
+            });
+        }
+
+        const allSubjects = window.get_all_system_subjects();
+        let activeClass = Object.keys(matrixState)[0] || classList[0] || '';
+
+        const modalId = 'rbac_matrix_studio_modal';
+        document.getElementById(modalId)?.remove();
+
+        const html = `
+        <div id="${modalId}" class="position-fixed top-0 start-0 w-100 h-100 d-flex flex-column animate__animated animate__fadeInUp"
+             style="background:#212529; z-index:999999; height:100dvh; overflow:hidden;">
+            <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark flex-shrink-0">
+                <button type="button" class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 border-0 bg-transparent"
+                        onclick="document.getElementById('${modalId}').remove()">
+                    <i class="bi bi-chevron-left fs-4"></i><span class="ms-1">Thoát</span>
+                </button>
+                <h6 class="fw-bold text-white mb-0 text-center flex-grow-1 text-truncate text-uppercase" style="font-size:0.96rem;">
+                    <i class="bi bi-grid-3x3-gap-fill text-warning me-1"></i>
+                    MA TRẬN LỚP × MÔN — <span class="text-info">${escHtml(teacherName || teacherRow.full_name || teacherId)}</span>
+                </h6>
+                <span id="rbac_total_pairs_badge" class="badge bg-warning text-dark fw-bold">0 cặp</span>
+            </div>
+
+            <div class="flex-grow-1 overflow-hidden p-2 p-md-3" style="min-height:0;">
+                <div class="row g-2 h-100 mx-auto" style="max-width:1040px;">
+                    <!-- CỘT TRÁI: CHỌN LỚP PHỤ TRÁCH -->
+                    <div class="col-12 col-md-4 d-flex flex-column h-100" style="min-height:0; max-height:100%;">
+                        <div class="text-white-50 small fw-bold text-uppercase mb-2 d-flex justify-content-between">
+                            <span>1. Chọn Lớp phụ trách</span>
+                            <span>${classList.length} lớp</span>
+                        </div>
+                        <input type="text" id="rbac_class_search" class="form-control form-control-sm text-white mb-2"
+                               style="background:#121416; border:1px solid #2b3035;" placeholder="Lọc tên lớp...">
+                        <div id="rbac_class_list_col" class="flex-grow-1 overflow-auto pe-1" style="min-height:0;"></div>
+                    </div>
+
+                    <!-- CỘT PHẢI: GÁN MÔN CHO LỚP ĐANG CHỌN (SÁNG TRÊN / MỜ DƯỚI) -->
+                    <div class="col-12 col-md-8 d-flex flex-column h-100" style="min-height:0; max-height:100%;">
+                        <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-1">
+                            <div class="text-white-50 small fw-bold text-uppercase">
+                                2. Môn giảng dạy tại lớp <span id="rbac_active_class_label" class="text-warning">${escHtml(activeClass)}</span>
+                            </div>
+                            <button type="button" id="rbac_clear_active_class_btn" class="btn btn-sm btn-outline-danger py-0 px-2" style="font-size:0.74rem;">
+                                Bỏ toàn bộ môn lớp này
+                            </button>
+                        </div>
+                        <div id="rbac_subject_list_col" class="flex-grow-1 overflow-auto pe-1" style="min-height:0;"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="border-top border-secondary bg-dark flex-shrink-0 d-flex w-100 mt-auto">
+                <button type="button" class="btn fw-bold py-3 flex-grow-1 text-white-50 bg-transparent border-0 border-end border-secondary"
+                        style="border-radius:0;" onclick="document.getElementById('${modalId}').remove()">
+                    HỦY BỎ
+                </button>
+                <button type="button" id="btn_save_rbac_matrix" class="btn fw-bold py-3 flex-grow-1 text-warning bg-transparent border-0"
+                        style="border-radius:0;">
+                    <i class="bi bi-shield-check me-2"></i>LƯU MA TRẬN PHÂN QUYỀN
+                </button>
+            </div>
+        </div>`;
+
+        document.body.insertAdjacentHTML('beforeend', html);
+
+        const classCol = document.getElementById('rbac_class_list_col');
+        const subjCol = document.getElementById('rbac_subject_list_col');
+        const activeLabel = document.getElementById('rbac_active_class_label');
+        const totalBadge = document.getElementById('rbac_total_pairs_badge');
+        const classSearch = document.getElementById('rbac_class_search');
+
+        const updateSummaryCount = () => {
+            let totalPairs = 0;
+            Object.values(matrixState).forEach(arr => { totalPairs += arr.length; });
+            totalBadge.textContent = `${totalPairs} cặp`;
+        };
+
+        const renderClassesColumn = () => {
+            const kw = (classSearch.value || '').trim().toLowerCase();
+            const filtered = classList.filter(c => !kw || c.toLowerCase().includes(kw));
+
+            classCol.innerHTML = filtered.map(cls => {
+                const clsPlan = new Set(window.get_subjects_of_class(cls));
+                const assigned = matrixState[cls] || [];
+                const hasException = assigned.some(s => !clsPlan.has(s));
+                const isActive = cls === activeClass;
+
+                return `
+                <div class="rbac-class-item mb-2 d-flex justify-content-between align-items-center ${isActive ? 'active' : ''}"
+                     data-rbac-cls="${escHtml(cls)}">
+                    <div class="min-w-0">
+                        <div class="fw-bold text-white text-truncate" style="font-size:0.88rem;">${escHtml(cls)}</div>
+                        <div class="small" style="font-size:0.72rem;">
+                            ${clsPlan.size === 0
+                                ? `<span class="text-warning">⚠️ Lớp chưa gán môn</span>`
+                                : `<span class="text-white-50">CT lớp: ${clsPlan.size} môn</span>`}
+                        </div>
+                    </div>
+                    <div class="d-flex align-items-center gap-1 flex-shrink-0">
+                        ${hasException ? `<span class="pick-pill-tag pick-pill-exception" title="Có môn ngoài CT lớp">⚠️ Ngoại lệ</span>` : ''}
+                        <span class="badge ${assigned.length > 0 ? 'bg-info text-dark' : 'bg-secondary bg-opacity-50 text-white-50'} rounded-pill">
+                            ${assigned.length} môn
+                        </span>
+                    </div>
+                </div>`;
+            }).join('');
+
+            classCol.querySelectorAll('.rbac-class-item').forEach(el => {
+                el.onclick = () => {
+                    activeClass = el.dataset.rbacCls;
+                    activeLabel.textContent = activeClass;
+                    renderClassesColumn();
+                    renderSubjectsColumn();
+                };
+            });
+        };
+
+        const renderSubjectsColumn = () => {
+            if (!activeClass) {
+                subjCol.innerHTML = `<div class="text-white-50 text-center py-5">Chưa có lớp nào trong hệ thống.</div>`;
+                return;
+            }
+            const clsPlanSet = new Set(window.get_subjects_of_class(activeClass));
+            const assignedSet = new Set(matrixState[activeClass] || []);
+
+            // Chia 2 nhóm: Sáng rõ (Thuộc CT lớp) ở trên — Làm mờ (Ngoài CT lớp) ở dưới
+            const inPlanSubjects = allSubjects.filter(s => clsPlanSet.has(s.key));
+            const outPlanSubjects = allSubjects.filter(s => !clsPlanSet.has(s.key));
+
+            const buildSubjectCard = (s, isOutOfPlan) => {
+                const checked = assignedSet.has(s.key);
+                let tagHtml = '';
+                if (isOutOfPlan) {
+                    tagHtml = checked
+                        ? `<span class="pick-pill-tag pick-pill-exception">⚠️ Ngoại lệ</span>`
+                        : `<span class="pick-pill-tag pick-pill-muted">Ngoài CT lớp</span>`;
+                } else {
+                    tagHtml = `<span class="badge bg-success bg-opacity-20 text-success border border-success border-opacity-25 rounded-pill" style="font-size:0.68rem;">Thuộc CT lớp</span>`;
+                }
+
+                return `
+                <label class="smart-pick-card d-flex align-items-center justify-content-between gap-2 mb-2 ${isOutOfPlan ? 'is-out-of-plan' : ''} ${checked ? 'is-checked' : ''}">
+                    <div class="d-flex align-items-center gap-2 min-w-0">
+                        <input type="checkbox" class="form-check-input m-0 flex-shrink-0 rbac-subj-chk"
+                               value="${escHtml(s.key)}" data-out-plan="${isOutOfPlan ? '1' : '0'}"
+                               ${checked ? 'checked' : ''} style="width:18px; height:18px;">
+                        <div class="min-w-0">
+                            <div class="fw-bold text-white text-truncate" style="font-size:0.88rem;">${escHtml(s.name)}</div>
+                            <div class="text-white-50 font-monospace" style="font-size:0.72rem;">${escHtml(s.key)}</div>
+                        </div>
+                    </div>
+                    <div class="flex-shrink-0 rbac-card-tag-slot">${tagHtml}</div>
+                </label>`;
+            };
+
+            let htmlOut = '';
+            if (inPlanSubjects.length > 0) {
+                htmlOut += `
+                <div class="text-info small fw-bold text-uppercase mb-2" style="font-size:0.74rem;">
+                    <i class="bi bi-check2-square me-1"></i>Môn thuộc chương trình lớp ${escHtml(activeClass)} (${inPlanSubjects.length})
+                </div>
+                ${inPlanSubjects.map(s => buildSubjectCard(s, false)).join('')}`;
+            } else {
+                htmlOut += `
+                <div class="p-2 px-3 rounded-3 mb-3 small text-warning" style="background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.35);">
+                    ⚠️ Lớp <b>${escHtml(activeClass)}</b> chưa được cấu hình môn học ở Mức 1. Bạn vẫn có thể tích chọn tạm ở danh sách bên dưới (dạng Ngoại lệ).
+                </div>`;
+            }
+
+            if (outPlanSubjects.length > 0) {
+                htmlOut += `
+                <div class="text-white-50 small fw-bold text-uppercase mt-3 mb-2 pt-2 border-top border-secondary border-opacity-25" style="font-size:0.74rem;">
+                    <i class="bi bi-eye-slash me-1"></i>Môn ngoài CT lớp (Làm mờ — vẫn tích được nếu học ghép / thi lại)
+                </div>
+                ${outPlanSubjects.map(s => buildSubjectCard(s, true)).join('')}`;
+            }
+
+            subjCol.innerHTML = htmlOut;
+
+            subjCol.querySelectorAll('.rbac-subj-chk').forEach(chk => {
+                chk.onchange = () => {
+                    const subjKey = chk.value;
+                    const isOut = chk.dataset.outPlan === '1';
+                    const arr = new Set(matrixState[activeClass] || []);
+                    if (chk.checked) arr.add(subjKey);
+                    else arr.delete(subjKey);
+
+                    if (arr.size > 0) matrixState[activeClass] = Array.from(arr);
+                    else delete matrixState[activeClass];
+
+                    // Cập nhật tức thì hiệu ứng sáng / mờ & nhãn Ngoại lệ
+                    const card = chk.closest('.smart-pick-card');
+                    card?.classList.toggle('is-checked', chk.checked);
+                    if (isOut) {
+                        const slot = card?.querySelector('.rbac-card-tag-slot');
+                        if (slot) {
+                            slot.innerHTML = chk.checked
+                                ? `<span class="pick-pill-tag pick-pill-exception">⚠️ Ngoại lệ</span>`
+                                : `<span class="pick-pill-tag pick-pill-muted">Ngoài CT lớp</span>`;
+                        }
+                    }
+                    updateSummaryCount();
+                    renderClassesColumn();
+                };
+            });
+        };
+
+        classSearch.oninput = renderClassesColumn;
+        document.getElementById('rbac_clear_active_class_btn').onclick = () => {
+            if (!activeClass) return;
+            delete matrixState[activeClass];
+            updateSummaryCount();
+            renderClassesColumn();
+            renderSubjectsColumn();
+        };
+
+        updateSummaryCount();
+        renderClassesColumn();
+        renderSubjectsColumn();
+
+        document.getElementById('btn_save_rbac_matrix').onclick = async function() {
+            const btn = this;
+            btn.disabled = true;
+            btn.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span>ĐANG LƯU...`;
+            try {
+                const flatClasses = Object.keys(matrixState);
+                const flatSubjects = Array.from(new Set(Object.values(matrixState).flat()));
+
+                let nextRbacConfig = teacherRow.rbac_config;
+                if (typeof nextRbacConfig === 'string') {
+                    try { nextRbacConfig = JSON.parse(nextRbacConfig); } catch (_) { nextRbacConfig = {}; }
+                }
+                if (!nextRbacConfig || typeof nextRbacConfig !== 'object' || Array.isArray(nextRbacConfig)) {
+                    nextRbacConfig = {};
+                }
+                nextRbacConfig = {
+                    ...nextRbacConfig,
+                    assigned_classes: flatClasses,
+                    allowed_classes: flatClasses,
+                    assigned_subjects: flatSubjects,
+                    allowed_subjects: flatSubjects,
+                    class_subject_matrix: matrixState
+                };
+
+                const { error } = await clientDb
+                    .from('users')
+                    .update({
+                        rbac_class_subject_matrix: matrixState,
+                        assigned_subjects: flatSubjects,
+                        rbac_config: nextRbacConfig
+                    })
+                    .ilike('student_id', String(teacherId).trim());
+
+                if (error) throw error;
+                document.getElementById(modalId)?.remove();
+                window.show_toast?.(`✅ Đã lưu Ma trận Lớp × Môn (${flatClasses.length} lớp, ${flatSubjects.length} môn)!`);
+            } catch (err) {
+                btn.disabled = false;
+                btn.innerHTML = `<i class="bi bi-shield-check me-2"></i>LƯU MA TRẬN PHÂN QUYỀN`;
+                window.show_toast?.(`❌ Lỗi lưu ma trận RBAC: ${err.message}`, true);
+            }
+        };
+    };
+
+    // ---------------------------------------------------------------------
+    // BỘ LỌC PHÒNG THI ONLINE & THÙNG RÁC THEO ĐÚNG CẶP (LỚP × MÔN)
+    // ---------------------------------------------------------------------
+
+    /**
+     * Tách chuỗi/mảng allowed_users của phòng thi thành danh sách tên lớp chuẩn hóa
+     */
+    const parseExamTargetClasses = (allowedUsers) => {
+        if (!allowedUsers) return [];
+        if (Array.isArray(allowedUsers)) return allowedUsers.map(normKey).filter(Boolean);
+        return String(allowedUsers)
+            .split(/[,;|\n]+/)
+            .map(normKey)
+            .filter(Boolean);
+    };
+
+    /**
+     * Kiểm tra giảng viên có quyền thấy 1 phòng thi cụ thể hay không
+     * Dùng chung cho cả danh sách Phòng thi Online đang mở lẫn Thùng rác!
+     */
+    window.can_user_access_exam_by_matrix = function(examRow, userObj = null) {
+        const u = userObj || window.current_user_obj || window.currentUser || {};
+        const role = String(u.role || window.current_user_role || '').toLowerCase();
+
+        // Admin toàn quyền xem mọi phòng thi & thùng rác
+        if (role === 'admin' || role === 'superadmin') return true;
+        if (!examRow) return false;
+
+        const examSubj = String(examRow.subject_key || '').trim();
+        const examTargets = parseExamTargetClasses(examRow.allowed_users);
+        const matrix = u.rbac_class_subject_matrix;
+
+        // ƯU TIÊN 1: Kiểm tra chặt theo đúng cặp (Lớp phụ trách × Môn được dạy ở lớp đó)
+        if (matrix && typeof matrix === 'object' && Object.keys(matrix).length > 0) {
+            // Chuẩn hóa key của ma trận
+            const normMatrix = {};
+            Object.keys(matrix).forEach(cls => {
+                normMatrix[normKey(cls)] = Array.isArray(matrix[cls]) ? matrix[cls] : [];
+            });
+
+            // Nếu phòng thi mở ALL: chỉ cho xem nếu giảng viên có dạy môn này ở ít nhất 1 lớp
+            if (examTargets.length === 0 || examTargets.includes('ALL') || examTargets.includes('TẤT CẢ')) {
+                return Object.values(normMatrix).some(subjs => subjs.includes(examSubj));
+            }
+
+            // Phải tồn tại ít nhất 1 lớp của phòng thi nằm trong ma trận VÀ lớp đó có đúng môn examSubj
+            return examTargets.some(cls => {
+                const allowedSubjsForClass = normMatrix[cls];
+                return Array.isArray(allowedSubjsForClass) && allowedSubjsForClass.includes(examSubj);
+            });
+        }
+
+        // FALLBACK (tài khoản giảng viên cũ chưa cấu hình ma trận): giao của allowed_classes & allowed_subjects
+        const oldSubjs = Array.isArray(u.allowed_subjects) ? u.allowed_subjects : [];
+        const oldClasses = (Array.isArray(u.allowed_classes) ? u.allowed_classes : []).map(normKey);
+        const subjOk = oldSubjs.length === 0 || oldSubjs.includes(examSubj);
+        const classOk = oldClasses.length === 0 || examTargets.includes('ALL') || examTargets.some(c => oldClasses.includes(c));
+        return subjOk && classOk;
+    };
+
+    /**
+     * Lọc mảng phòng thi (dùng cho cả danh sách chính và Thùng rác)
+     */
+    window.filter_exams_by_rbac_matrix = function(examList, userObj = null) {
+        if (!Array.isArray(examList)) return [];
+        return examList.filter(ex => window.can_user_access_exam_by_matrix(ex, userObj));
+    };
+
+    // =====================================================================
+    // PHẦN 3: BỘ LỌC CHẶT — CHỈ LẤY LỚP ĐƯỢC PHÂN QUYỀN RBAC HOẶC TỰ TẠO
+    // =====================================================================
+    const normId = (v) => String(v || '').trim().toLowerCase();
+    let _strictCache = null;
+    let _strictCacheAt = 0;
+    let _strictLoadingPromise = null;
+    let _allSystemClasses = new Set();
+    let _allSystemStudents = new Map();
+    let _managedStudentsMap = new Map();
+
+    const parseJsonSafe = (val, fallback = null) => {
+        if (!val) return fallback;
+        if (typeof val === 'object') return val;
+        if (typeof val === 'string') {
+            try { return JSON.parse(val); } catch (_) { return fallback; }
+        }
+        return fallback;
+    };
+
+// 3A. Nạp đồng bộ Scope (Bảo mật: Chỉ tải đúng dữ liệu thuộc phạm vi giảng viên, không log thông tin hệ thống)
+    window.get_strict_teacher_scope = async function(force = false) {
+        const clientDb = getDb();
+        const localU = window.current_user_obj || window.currentUser || {};
+        const teacherId = await window.get_current_teacher_rbac_id(clientDb);
+
+        if (!teacherId || teacherId === 'global') {
+            return { teacherId: 'global', role: '', isAdmin: false, managedClasses: new Set(), matrix: {} };
+        }
+
+        const now = Date.now();
+        if (!force && _strictCache && _strictCache.teacherId === teacherId && (now - _strictCacheAt < 15000)) {
+            return _strictCache;
+        }
+        if (_strictLoadingPromise && !force) return _strictLoadingPromise;
+
+        _strictLoadingPromise = (async () => {
+            try {
+                let userRow = { ...localU };
+
+                // Bước 1: Chỉ truy vấn đúng dòng hồ sơ của tài khoản đang đăng nhập
+                if (clientDb) {
+                    const { data: foundTeacher, error: tErr } = await clientDb
+                        .from('users')
+                        .select('student_id, full_name, role, class_code, permissions, assigned_subjects, rbac_class_subject_matrix, rbac_config')
+                        .ilike('student_id', teacherId)
+                        .maybeSingle();
+
+                    if (!tErr && foundTeacher) {
+                        userRow = { ...foundTeacher, _freshFromDb: true };
+                        if (window.current_user_obj) Object.assign(window.current_user_obj, foundTeacher);
+                    }
+                }
+
+                const role = normId(userRow.role || window.current_user_role);
+                const isAdmin = (role === 'admin' || role === 'superadmin' || role === 'all');
+
+                const rawMatrix = parseJsonSafe(userRow.rbac_class_subject_matrix, null);
+                const rawRbacCfg = parseJsonSafe(userRow.rbac_config, {}) || {};
+                const rawPerms = parseJsonSafe(userRow.permissions, {}) || {};
+                const liveProfile = window.current_rbac_profile || {};
+
+                const rbacClasses = new Set();
+                const createdClasses = new Set();
+                const createdStudentIds = new Set();
+                const matrix = {};
+
+                let hasAllClasses = false;
+                const isAllToken = (token) => {
+                    const k = normKey(token);
+                    return k === 'ALL' || k === 'TẤT CẢ' || k === '*';
+                };
+
+                const isValidClassToken = (token) => {
+                    const k = normKey(token);
+                    return Boolean(k && !isAllToken(k) && k !== 'TEACHER' && k !== 'ADMIN' && k !== 'STUDENT' && k !== 'GLOBAL');
+                };
+
+                const pushClassList = (list, targetSet = rbacClasses, allowAllFlag = true) => {
+                    if (!list) return;
+                    const arr = Array.isArray(list)
+                        ? list
+                        : (typeof list === 'string' ? list.split(/[,;|\n]+/) : []);
+                    arr.forEach(item => {
+                        if (allowAllFlag && isAllToken(item)) {
+                            hasAllClasses = true;
+                        } else if (isValidClassToken(item)) {
+                            targetSet.add(normKey(item));
+                        }
+                    });
+                };
+
+                // Đọc từ Ma trận Lớp x Môn
+                [rawMatrix, rawRbacCfg.class_subject_matrix, liveProfile.class_subject_matrix].forEach(mObj => {
+                    const parsed = parseJsonSafe(mObj, null);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                        Object.keys(parsed).forEach(cls => {
+                            const k = normKey(cls);
+                            const subjs = Array.isArray(parsed[cls])
+                                ? parsed[cls].map(s => String(s).trim()).filter(Boolean)
+                                : [];
+                            if (isValidClassToken(k) && subjs.length > 0) {
+                                rbacClasses.add(k);
+                                matrix[k] = Array.from(new Set([...(matrix[k] || []), ...subjs]));
+                            }
+                        });
+                    }
+                });
+
+                // Đọc từ assigned_classes
+                pushClassList(rawRbacCfg.assigned_classes, rbacClasses);
+                pushClassList(rawRbacCfg.allowed_classes, rbacClasses);
+                pushClassList(rawPerms.assigned_classes, rbacClasses);
+                if (!userRow._freshFromDb) {
+                    pushClassList(liveProfile.assigned_classes, rbacClasses);
+                }
+                if (userRow.class_code) pushClassList(userRow.class_code, rbacClasses);
+
+                // Đọc lớp & SV tự tạo từ cấu hình giảng viên
+                pushClassList(rawRbacCfg.created_classes, createdClasses, false);
+                pushClassList(rawPerms.created_classes, createdClasses, false);
+                (Array.isArray(rawRbacCfg.created_students) ? rawRbacCfg.created_students : [])
+                    .map(normId).filter(Boolean).forEach(id => createdStudentIds.add(id));
+
+                const initialClasses = new Set([...rbacClasses, ...createdClasses]);
+                const needFullSystemFetch = isAdmin || hasAllClasses;
+
+                let scopedUsersRows = [];
+                let scopedClassesRows = [];
+                let fetchedUsersOk = false;
+                let fetchedClassesOk = false;
+
+                // Bước 2: Chỉ tải từ Supabase đúng các lớp & sinh viên nằm trong phạm vi được phép
+                if (clientDb) {
+                    const SAFE_STU_COLS = 'student_id, full_name, role, class_code, nganh_hoc, khoa_hoc, rbac_config, permissions';
+
+                    if (needFullSystemFetch) {
+                        const [uRes, cRes] = await Promise.all([
+                            clientDb.from('users').select(SAFE_STU_COLS).range(0, 4999),
+                            clientDb.from('classes').select('class_code, class_name, subjects')
+                        ]);
+                        if (!uRes.error && Array.isArray(uRes.data)) {
+                            scopedUsersRows = uRes.data;
+                            fetchedUsersOk = true;
+                        }
+                        if (!cRes.error && Array.isArray(cRes.data)) {
+                            scopedClassesRows = cRes.data;
+                            fetchedClassesOk = true;
+                        }
+                    } else if (initialClasses.size > 0 || createdStudentIds.size > 0) {
+                        const orFilters = [];
+                        initialClasses.forEach(c => {
+                            const safeCls = String(c).replace(/"/g, '').trim();
+                            if (safeCls) orFilters.push(`class_code.ilike."${safeCls}"`);
+                        });
+                        createdStudentIds.forEach(sid => {
+                            const safeSid = String(sid).replace(/"/g, '').trim();
+                            if (safeSid) orFilters.push(`student_id.ilike."${safeSid}"`);
+                        });
+
+                        const classQueryCandidates = Array.from(new Set(
+                            Array.from(initialClasses).flatMap(c => [c, c.toLowerCase()])
+                        ));
+
+                        const queries = [
+                            orFilters.length > 0
+                                ? clientDb.from('users').select(SAFE_STU_COLS).or(orFilters.join(',')).range(0, 4999)
+                                : Promise.resolve({ data: [] }),
+                            classQueryCandidates.length > 0
+                                ? clientDb.from('classes').select('class_code, class_name, subjects').in('class_code', classQueryCandidates)
+                                : Promise.resolve({ data: [] })
+                        ];
+
+                        const [uRes, cRes] = await Promise.all(queries);
+                        if (!uRes.error && Array.isArray(uRes.data)) {
+                            scopedUsersRows = uRes.data;
+                            fetchedUsersOk = true;
+                        }
+                        if (!cRes.error && Array.isArray(cRes.data)) {
+                            scopedClassesRows = cRes.data;
+                            fetchedClassesOk = true;
+                        }
+                    }
+                }
+
+                // Loại bỏ các mã lớp mồ côi (đã xóa khỏi public.classes và không còn sinh viên nào mang class_code)
+                if (!needFullSystemFetch && fetchedClassesOk && fetchedUsersOk) {
+                    const aliveClasses = new Set();
+                    scopedClassesRows.forEach(c => {
+                        const code = normKey(c.class_code || c.class_name);
+                        if (isValidClassToken(code)) aliveClasses.add(code);
+                    });
+                    scopedUsersRows.forEach(row => {
+                        const r = normId(row.role);
+                        if (r === 'admin' || r === 'superadmin' || r === 'teacher' || r === 'giang_vien') return;
+                        const code = normKey(row.class_code || row.class_name || row.className);
+                        if (isValidClassToken(code)) aliveClasses.add(code);
+                    });
+
+                    Array.from(rbacClasses).forEach(cls => {
+                        if (!aliveClasses.has(cls)) rbacClasses.delete(cls);
+                    });
+                    Array.from(createdClasses).forEach(cls => {
+                        if (!aliveClasses.has(cls)) createdClasses.delete(cls);
+                    });
+                    Object.keys(matrix).forEach(cls => {
+                        if (!aliveClasses.has(cls)) delete matrix[cls];
+                    });
+                }
+
+                const scopedClsSet = new Set(initialClasses);
+                scopedClassesRows.forEach(c => {
+                    const code = normKey(c.class_code || c.class_name);
+                    if (isValidClassToken(code)) scopedClsSet.add(code);
+                });
+
+                if (hasAllClasses) {
+                    scopedClsSet.forEach(c => rbacClasses.add(c));
+                }
+
+                const managedClasses = new Set([...rbacClasses, ...createdClasses]);
+                const myStuMap = new Map();
+
+                scopedUsersRows.forEach(row => {
+                    const r = normId(row.role);
+                    if (r === 'admin' || r === 'superadmin' || r === 'teacher' || r === 'giang_vien') return;
+
+                    const sid = String(row.student_id || '').trim();
+                    const sidLow = normId(sid);
+                    if (!sidLow) return;
+
+                    const cls = normKey(row.class_code || row.class_name || row.className);
+                    const stuCfg = parseJsonSafe(row.rbac_config, {}) || {};
+                    const stuPerms = parseJsonSafe(row.permissions, {}) || {};
+                    const creator = normId(
+                        stuCfg.created_by || stuCfg.owner || stuCfg.teacher_id ||
+                        stuPerms.created_by || stuPerms.owner || ''
+                    );
+
+                    if (creator && creator === teacherId) {
+                        if (isValidClassToken(cls)) {
+                            createdClasses.add(cls);
+                            managedClasses.add(cls);
+                        }
+                        createdStudentIds.add(sidLow);
+                    }
+
+                    const isOwned = needFullSystemFetch
+                        || createdStudentIds.has(sidLow)
+                        || (creator && creator === teacherId)
+                        || (cls && managedClasses.has(cls));
+
+                    if (isOwned) {
+                        myStuMap.set(sidLow, {
+                            student_id: sid,
+                            full_name: row.full_name || sid,
+                            class_name: cls,
+                            creator
+                        });
+                    }
+                });
+
+                if (!isAdmin && window.current_rbac_profile && typeof window.current_rbac_profile === 'object') {
+                    window.current_rbac_profile.assigned_classes = Array.from(managedClasses);
+                }
+
+                // Chỉ lưu đúng dữ liệu trong phạm vi của user hiện tại vào bộ nhớ đệm
+                _allSystemClasses = new Set(managedClasses);
+                _allSystemStudents = new Map(myStuMap);
+                _managedStudentsMap = myStuMap;
+
+                _strictCache = {
+                    teacherId,
+                    role,
+                    isAdmin,
+                    rbacClasses,
+                    createdClasses,
+                    createdStudentIds,
+                    managedClasses,
+                    matrix
+                };
+                _strictCacheAt = Date.now();
+
+                return _strictCache;
+            } finally {
+                _strictLoadingPromise = null;
+            }
+        })();
+
+        return _strictLoadingPromise;
+    };
+
+    window.reset_strict_teacher_scope_cache = function() {
+        _strictCache = null;
+        _strictCacheAt = 0;
+        _strictLoadingPromise = null;
+        _managedStudentsMap = new Map();
+    };
+
+    window.get_my_managed_students = async function(force = false) {
+        await window.get_strict_teacher_scope(force);
+        return Array.from(_managedStudentsMap.values());
+    };
+
+    // Gắn dấu người tạo vào cột rbac_config của bảng users khi giảng viên tạo/import SV mới
+    window.attach_creator_to_new_student_payload = async function(studentPayload) {
+        const scope = await window.get_strict_teacher_scope();
+        if (!studentPayload || typeof studentPayload !== 'object') return studentPayload;
+
+        const copy = { ...studentPayload };
+        const existingCfg = parseJsonSafe(copy.rbac_config, {}) || {};
+        copy.rbac_config = {
+            ...existingCfg,
+            created_by: scope.teacherId,
+            created_at_rbac: new Date().toISOString()
+        };
+        return copy;
+    };
+
+    window.get_eligible_students_for_exam = async function(selectedClasses = [], specialStudentIds = []) {
+        const scope = await window.get_strict_teacher_scope();
+        const myStudents = await window.get_my_managed_students();
+
+        const validClasses = new Set(
+            (selectedClasses || []).map(normKey).filter(cls => scope.isAdmin || scope.managedClasses.has(cls))
+        );
+        const validSpecial = new Set(
+            (specialStudentIds || []).map(normId).filter(id => _managedStudentsMap.has(id))
+        );
+
+        return myStudents.filter(stu =>
+            validClasses.has(stu.class_name) || validSpecial.has(normId(stu.student_id))
+        );
+    };
+
+    window.search_my_students_for_special_exam = async function(keyword = '', excludeClasses = [], alreadySpecialIds = []) {
+        const myStudents = await window.get_my_managed_students();
+        const kw = normId(keyword);
+        const excludeClsSet = new Set((excludeClasses || []).map(normKey));
+        const alreadySet = new Set((alreadySpecialIds || []).map(normId));
+
+        return myStudents.filter(stu => {
+            const sidLow = normId(stu.student_id);
+            if (alreadySet.has(sidLow)) return false;
+            if (excludeClsSet.has(stu.class_name)) return false;
+            if (!kw) return true;
+            return sidLow.includes(kw) || normId(stu.full_name).includes(kw) || normId(stu.class_name).includes(kw);
+        });
+    };
+
+    // Module độc lập: Cho phép giảng viên tạo riêng tài khoản học viên (khóa role + bắt chọn lớp)
+    (() => {
+        const ALLOWED_STUDENT_ROLES = new Set(['medical', 'k12', 'student']);
+        const MODAL_ID = 'rbac_teacher_add_student_modal';
+        const STYLE_ID = 'rbac_teacher_add_student_styles';
+
+        const esc = (s) => (typeof window._rbacEsc === 'function'
+            ? window._rbacEsc(s)
+            : String(s ?? '')
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'));
+
+        const escapeLike = (v) => String(v || '').replace(/[\\%_]/g, '\\$&');
+        const normCode = (v) => String(v || '').trim().toUpperCase();
+        const normIdLocal = (v) => String(v || '').trim().toLowerCase();
+        const getDb = () => (typeof db !== 'undefined' ? db : window._supabase);
+
+        const canTeacherAddStudent = () => {
+            const role = normIdLocal(window.current_user_role || window.current_rbac_profile?.role);
+            if (role === 'admin' || role === 'superadmin') return true;
+            if (typeof window.has_rbac_permission === 'function') {
+                return Boolean(
+                    window.has_rbac_permission('sys_manage_users_classes') ||
+                    window.has_rbac_permission('sys_create_class')
+                );
+            }
+            return false;
+        };
+
+        const parseSubjectList = (raw) => {
+            if (!raw) return [];
+            let arr = raw;
+            if (typeof raw === 'string') {
+                const trimmed = raw.trim();
+                if (!trimmed) return [];
+                if (trimmed.startsWith('[')) {
+                    try { arr = JSON.parse(trimmed); } catch (_) { arr = trimmed.split(','); }
+                } else {
+                    arr = trimmed.split(',');
+                }
+            }
+            if (!Array.isArray(arr)) return [];
+            return Array.from(new Set(
+                arr.map(x => String(x || '').trim().replace(/_view$/i, '').toLowerCase()).filter(Boolean)
+            ));
+        };
+
+        const loadClassViewTokens = async (classCode, teacherId, isAdmin) => {
+            const clsUpper = normCode(classCode);
+            if (!clsUpper) return [];
+            const clientDb = getDb();
+            const tokens = new Set();
+
+            if (clientDb) {
+                try {
+                    const { data, error } = await clientDb
+                        .from('class_subjects')
+                        .select('teacher_id, class_name, subjects')
+                        .ilike('class_name', escapeLike(clsUpper));
+
+                    if (!error && Array.isArray(data)) {
+                        const exactRows = data.filter(r => normCode(r.class_name) === clsUpper);
+                        const myRows = !isAdmin && teacherId
+                            ? exactRows.filter(r => normIdLocal(r.teacher_id) === normIdLocal(teacherId))
+                            : exactRows;
+                        const rowsToUse = myRows.length > 0 ? myRows : exactRows;
+                        rowsToUse.forEach(r => {
+                            parseSubjectList(r.subjects).forEach(s => tokens.add(`${s}_view`));
+                        });
+                    }
+                } catch (err) {
+                    console.warn('[RBAC Add Student] Lỗi đọc class_subjects:', err);
+                }
+            }
+
+            if (tokens.size === 0 && window._class_subjects_map && typeof window._class_subjects_map === 'object') {
+                Object.entries(window._class_subjects_map).forEach(([k, val]) => {
+                    if (normCode(k) === clsUpper) {
+                        parseSubjectList(val).forEach(s => tokens.add(`${s}_view`));
+                    }
+                });
+            }
+
+            return Array.from(tokens).sort();
+        };
+
+        const ensureStyles = () => {
+            if (document.getElementById(STYLE_ID)) return;
+            const styleEl = document.createElement('style');
+            styleEl.id = STYLE_ID;
+            styleEl.textContent = `
+                @media (max-width: 767.98px) {
+                    .mobile-px-half { padding-left: 0.5px !important; padding-right: 0.5px !important; }
+                    .mobile-margin-0 { margin-left: 0 !important; margin-right: 0 !important; }
+                }
+                #${MODAL_ID} .unified-input {
+                    padding: 10px 15px !important;
+                    border-radius: 12px !important;
+                    font-size: 0.95rem !important;
+                    height: 48px !important;
+                    line-height: 1.5 !important;
+                    box-shadow: 0 2px 5px rgba(0,0,0,0.1) !important;
+                    background: #1a1d20 !important;
+                    border: 1px solid #2b3035 !important;
+                    color: #fff !important;
+                    color-scheme: dark;
+                }
+                #${MODAL_ID} .unified-input:focus {
+                    border-color: #0ea5e9 !important;
+                    box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.15) !important;
+                    outline: none;
+                }
+                #${MODAL_ID} .unified-input::placeholder { color: #6c757d; }
+                #${MODAL_ID} .dark-label {
+                    font-size: 0.75rem;
+                    font-weight: 700;
+                    color: #adb5bd;
+                    margin-bottom: 4px;
+                    letter-spacing: 0.5px;
+                }
+                #${MODAL_ID} .custom-scrollbar {
+                    overflow-x: hidden;
+                    -webkit-overflow-scrolling: touch;
+                    touch-action: pan-y;
+                    scrollbar-width: none;
+                }
+                #${MODAL_ID} .custom-scrollbar::-webkit-scrollbar { display: none; }
+                #${MODAL_ID} .ts-footer-btn {
+                    min-height: 54px;
+                    border-radius: 0 !important;
+                    background: transparent;
+                    border: 0;
+                    transition: background 0.15s ease;
+                    -webkit-tap-highlight-color: transparent;
+                }
+                #${MODAL_ID} .ts-footer-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); }
+                #${MODAL_ID} .ts-footer-btn.is-save:hover:not(:disabled) { background: rgba(14, 165, 233, 0.14); }
+                #${MODAL_ID} .ts-footer-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+            `;
+            document.head.appendChild(styleEl);
+        };
+
+        window.open_teacher_add_student_modal = async function(defaultClassCode = '') {
+            if (!canTeacherAddStudent()) {
+                window.show_toast?.('⛔ Tài khoản của bạn chưa được cấp quyền thêm sinh viên/lớp học!', true);
+                return;
+            }
+
+            const clientDb = getDb();
+            if (!clientDb) {
+                window.show_toast?.('❌ Không kết nối được Supabase.', true);
+                return;
+            }
+
+            ensureStyles();
+            document.getElementById(MODAL_ID)?.remove();
+
+            let scope = null;
+            if (typeof window.get_strict_teacher_scope === 'function') {
+                scope = await window.get_strict_teacher_scope();
+            }
+            const isAdmin = Boolean(scope?.isAdmin) || ['admin', 'superadmin'].includes(normIdLocal(window.current_user_role));
+            const teacherId = String(
+                scope?.teacherId || window.current_rbac_profile?.student_id || window.current_student_id || ''
+            ).trim();
+
+            const allowedClassSet = new Set();
+            if (scope?.managedClasses) {
+                scope.managedClasses.forEach(c => {
+                    const k = normCode(c);
+                    if (k && k !== 'ALL' && k !== '*') allowedClassSet.add(k);
+                });
+            }
+            if (isAdmin) {
+                try {
+                    const { data: clsRows } = await clientDb.from('classes').select('class_code');
+                    (clsRows || []).forEach(r => {
+                        const k = normCode(r.class_code);
+                        if (k) allowedClassSet.add(k);
+                    });
+                } catch (_) {}
+            }
+
+            const classList = Array.from(allowedClassSet).sort((a, b) => a.localeCompare(b, 'vi'));
+            const preferCls = normCode(defaultClassCode);
+            const initialClass = (preferCls && allowedClassSet.has(preferCls)) ? preferCls : (classList[0] || '');
+            const hasNoClass = classList.length === 0;
+
+            const classOptionsHtml = hasNoClass
+                ? `<option value="">-- Chưa có lớp nào --</option>`
+                : classList.map(c => `<option value="${esc(c)}" ${c === initialClass ? 'selected' : ''}>${esc(c)}</option>`).join('');
+
+            const modalEl = document.createElement('div');
+            modalEl.id = MODAL_ID;
+            modalEl.className = 'position-fixed top-0 start-0 w-100 h-100 d-flex flex-column animate__animated animate__fadeInUp';
+            modalEl.setAttribute('role', 'dialog');
+            modalEl.setAttribute('aria-modal', 'true');
+            modalEl.style.cssText = 'background: #212529; z-index: 1000050; overflow: hidden; height: 100dvh;';
+
+            modalEl.innerHTML = `
+                <!-- HEADER TRÀN VIỀN -->
+                <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark flex-shrink-0"
+                     style="margin-left: -0.5px; margin-right: -0.5px;">
+                    <button type="button" id="ts_btn_close_top"
+                            class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 border-0 bg-transparent flex-shrink-0">
+                        <i class="bi bi-chevron-left fs-4"></i><span class="ms-1">Thoát</span>
+                    </button>
+                    <h6 class="fw-bold text-white mb-0 text-center flex-grow-1 text-truncate text-uppercase px-2"
+                        style="font-size: 0.96rem; letter-spacing: 0.4px;">
+                        <i class="bi bi-person-plus-fill text-info me-1"></i>THÊM SINH VIÊN MỚI
+                    </h6>
+                    <span class="flex-shrink-0" style="width: 64px;"></span>
+                </div>
+
+                <!-- BODY TRƯỢT TỰ DO -->
+                <div class="flex-grow-1 overflow-auto custom-scrollbar p-0 p-md-3" style="min-height: 0;">
+                    <div class="mobile-px-half mx-auto py-2 py-md-0" style="max-width: 680px;">
+
+                        <div id="ts_alert_box" class="d-none rounded-4 p-3 mb-2 mobile-margin-0 small"></div>
+
+                        ${hasNoClass ? `
+                        <div class="rounded-4 p-3 mb-2 mobile-margin-0"
+                             style="background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.45);">
+                            <div class="fw-bold text-warning mb-1">
+                                <i class="bi bi-exclamation-triangle-fill me-1"></i>Chưa có lớp học nào thuộc phạm vi của bạn
+                            </div>
+                            <div class="small text-white-50 mb-3" style="line-height: 1.5;">
+                                Để đảm bảo phân quyền an toàn, mỗi sinh viên mới phải gắn với một lớp học do bạn quản lý. Hãy tạo lớp trước rồi quay lại thêm sinh viên.
+                            </div>
+                            <button type="button" id="ts_btn_goto_create_class" class="btn btn-sm btn-warning fw-bold px-3 rounded-pill">
+                                <i class="bi bi-plus-lg me-1"></i>Tạo lớp học ngay
+                            </button>
+                        </div>` : ''}
+
+                        <div class="rounded-4 p-3 mb-2 mobile-margin-0"
+                             style="background: rgba(0,0,0,0.15); border: 1px solid #2b3035;">
+                            <div class="d-flex justify-content-between align-items-center mb-2">
+                                <span class="dark-label text-uppercase mb-0">Thông tin tài khoản học viên</span>
+                                <span class="badge bg-info bg-opacity-10 text-info border border-info border-opacity-50"
+                                      style="font-size: 0.68rem;">
+                                    <i class="bi bi-shield-lock-fill me-1"></i>Chỉ tạo tài khoản học viên
+                                </span>
+                            </div>
+                            <div class="row g-2 mobile-margin-0">
+                                <div class="col-12 col-sm-5 px-0 pe-sm-1">
+                                    <label class="dark-label text-uppercase" for="ts_student_id">Mã SV / Tên đăng nhập *</label>
+                                    <input type="text" id="ts_student_id" class="form-control unified-input font-monospace"
+                                           placeholder="VD: 26DHYD001" autocomplete="off">
+                                </div>
+                                <div class="col-12 col-sm-7 px-0 ps-sm-1">
+                                    <label class="dark-label text-uppercase" for="ts_full_name">Họ và tên *</label>
+                                    <input type="text" id="ts_full_name" class="form-control unified-input"
+                                           placeholder="VD: Nguyễn Văn A" autocomplete="off">
+                                </div>
+                                <div class="col-12 px-0 mt-2">
+                                    <div class="d-flex justify-content-between align-items-center">
+                                        <label class="dark-label text-uppercase" for="ts_password">Mật khẩu khởi tạo</label>
+                                        <button type="button" id="ts_btn_fill_pw"
+                                                class="btn btn-link btn-sm text-info p-0 text-decoration-none"
+                                                style="font-size: 0.72rem;">
+                                            Lấy theo Mã SV
+                                        </button>
+                                    </div>
+                                    <input type="text" id="ts_password" class="form-control unified-input font-monospace"
+                                           placeholder="Để trống sẽ mặc định bằng Mã SV" autocomplete="off">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="rounded-4 p-3 mb-2 mobile-margin-0"
+                             style="background: rgba(0,0,0,0.15); border: 1px solid #2b3035;">
+                            <div class="dark-label text-uppercase mb-2">Phạm vi lớp &amp; phân loại</div>
+                            <div class="row g-2 mobile-margin-0">
+                                <div class="col-12 col-sm-6 px-0 pe-sm-1">
+                                    <label class="dark-label text-uppercase" for="ts_class_code">Lớp học (bắt buộc) *</label>
+                                    <select id="ts_class_code" class="form-select unified-input" ${hasNoClass ? 'disabled' : ''}>
+                                        ${classOptionsHtml}
+                                    </select>
+                                </div>
+                                <div class="col-12 col-sm-6 px-0 ps-sm-1">
+                                    <label class="dark-label text-uppercase" for="ts_role">Loại tài khoản (đã khóa)</label>
+                                    <select id="ts_role" class="form-select unified-input">
+                                        <option value="medical" selected>Sinh viên / Học viên (medical)</option>
+                                        <option value="k12">Học sinh phổ thông (k12)</option>
+                                    </select>
+                                </div>
+                                <div class="col-12 col-sm-7 px-0 pe-sm-1 mt-2">
+                                    <label class="dark-label text-uppercase" for="ts_nganh_hoc">Ngành học (tùy chọn)</label>
+                                    <input type="text" id="ts_nganh_hoc" class="form-control unified-input"
+                                           placeholder="VD: Kỹ thuật xét nghiệm y học">
+                                </div>
+                                <div class="col-12 col-sm-5 px-0 ps-sm-1 mt-2">
+                                    <label class="dark-label text-uppercase" for="ts_khoa_hoc">Khóa học (tùy chọn)</label>
+                                    <input type="text" id="ts_khoa_hoc" class="form-control unified-input"
+                                           placeholder="VD: 2026-2029">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="rounded-4 p-3 mb-2 mobile-margin-0"
+                             style="background: rgba(0,0,0,0.15); border: 1px solid #2b3035;">
+                            <div class="form-check form-switch d-flex align-items-center gap-2 ps-0 mb-2">
+                                <input class="form-check-input ms-0 mt-0 flex-shrink-0" type="checkbox"
+                                       id="ts_auto_grant_view" checked style="cursor: pointer; width: 2.4em; height: 1.25em;">
+                                <label class="form-check-label small fw-bold text-white mb-0" for="ts_auto_grant_view" style="cursor: pointer;">
+                                    Tự cấp quyền xem môn (<span class="font-monospace text-info">_view</span>) theo lớp đã chọn
+                                </label>
+                            </div>
+                            <div id="ts_view_tokens_preview" class="d-flex flex-wrap gap-1 small text-white-50">
+                                Đang kiểm tra môn học của lớp...
+                            </div>
+
+                            <hr class="border-secondary opacity-25 my-3">
+
+                            <div class="form-check d-flex align-items-center gap-2 ps-0 mb-0">
+                                <input class="form-check-input ms-0 mt-0 flex-shrink-0" type="checkbox"
+                                       id="ts_keep_open" style="cursor: pointer;">
+                                <label class="form-check-label small text-white-50 mb-0" for="ts_keep_open" style="cursor: pointer;">
+                                    Lưu xong giữ lại form &amp; lớp để thêm sinh viên tiếp theo
+                                </label>
+                            </div>
+
+                            <div class="mt-2 pt-2 border-top border-secondary border-opacity-25 text-white-50" style="font-size: 0.72rem;">
+                                <i class="bi bi-person-badge me-1 text-info"></i>Tự động gắn người tạo:
+                                <span class="font-monospace text-white">${esc(teacherId || '(tài khoản hiện tại)')}</span>
+                            </div>
+                        </div>
+
+                    </div>
+                </div>
+
+                <!-- FOOTER CHỐT ĐÁY -->
+                <div class="border-top border-secondary bg-dark flex-shrink-0 d-flex w-100 mt-auto">
+                    <button type="button" id="ts_btn_cancel"
+                            class="btn fw-bold py-3 px-2 flex-grow-1 text-white-50 border-end border-secondary ts-footer-btn lh-sm"
+                            style="border-radius: 0; flex-basis: 0;">
+                        HỦY
+                    </button>
+                    <button type="button" id="ts_btn_save"
+                            class="btn fw-bold py-3 px-2 flex-grow-1 text-info ts-footer-btn is-save lh-sm"
+                            style="border-radius: 0; flex-basis: 0;" ${hasNoClass ? 'disabled' : ''}>
+                        <i class="bi bi-person-check-fill me-1"></i>LƯU SINH VIÊN
+                    </button>
+                </div>
+            `;
+
+            document.body.appendChild(modalEl);
+
+            const elId = modalEl.querySelector('#ts_student_id');
+            const elName = modalEl.querySelector('#ts_full_name');
+            const elPw = modalEl.querySelector('#ts_password');
+            const elCls = modalEl.querySelector('#ts_class_code');
+            const elRole = modalEl.querySelector('#ts_role');
+            const elNganh = modalEl.querySelector('#ts_nganh_hoc');
+            const elKhoa = modalEl.querySelector('#ts_khoa_hoc');
+            const elAutoView = modalEl.querySelector('#ts_auto_grant_view');
+            const elKeepOpen = modalEl.querySelector('#ts_keep_open');
+            const elTokens = modalEl.querySelector('#ts_view_tokens_preview');
+            const elAlert = modalEl.querySelector('#ts_alert_box');
+            const btnSave = modalEl.querySelector('#ts_btn_save');
+
+            let currentViewTokens = [];
+            let createdCount = 0;
+
+            const showInlineAlert = (msg, type = 'danger') => {
+                const palette = type === 'success'
+                    ? 'background: rgba(16,185,129,0.12); border: 1px solid rgba(16,185,129,0.45); color: #6ee7b7;'
+                    : 'background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.45); color: #fca5a5;';
+                elAlert.className = 'rounded-4 p-3 mb-2 mobile-margin-0 small';
+                elAlert.style.cssText = palette;
+                elAlert.innerHTML = msg;
+            };
+            const hideInlineAlert = () => elAlert.classList.add('d-none');
+
+            const refreshTokensPreview = async () => {
+                const cls = normCode(elCls.value);
+                if (!cls) {
+                    currentViewTokens = [];
+                    elTokens.innerHTML = `<span class="text-white-50">Chưa chọn lớp.</span>`;
+                    return;
+                }
+                elTokens.innerHTML = `<span class="text-white-50">Đang tải môn học của lớp ${esc(cls)}...</span>`;
+                currentViewTokens = await loadClassViewTokens(cls, teacherId, isAdmin);
+                if (currentViewTokens.length === 0) {
+                    elTokens.innerHTML = `<span class="text-warning"><i class="bi bi-info-circle me-1"></i>Lớp ${esc(cls)} chưa được gán môn học nào (bạn có thể gán sau).</span>`;
+                } else {
+                    elTokens.innerHTML = currentViewTokens.map(t =>
+                        `<span class="badge bg-info bg-opacity-10 text-info border border-info border-opacity-50 font-monospace" style="font-size: 0.7rem;">${esc(t)}</span>`
+                    ).join('');
+                }
+            };
+
+            const closeModal = () => {
+                document.removeEventListener('keydown', onKeyDown);
+                modalEl.remove();
+                if (createdCount > 0 && typeof window.render_user_management === 'function' && document.querySelector('[data-rbac-add-stu-btn]')) {
+                    window.render_user_management();
+                }
+            };
+
+            const onKeyDown = (e) => {
+                if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    closeModal();
+                }
+            };
+
+            modalEl.querySelector('#ts_btn_close_top').addEventListener('click', closeModal);
+            modalEl.querySelector('#ts_btn_cancel').addEventListener('click', closeModal);
+            modalEl.querySelector('#ts_btn_fill_pw').addEventListener('click', () => {
+                elPw.value = String(elId.value || '').trim();
+            });
+            modalEl.querySelector('#ts_btn_goto_create_class')?.addEventListener('click', () => {
+                closeModal();
+                window.open_create_class_modal?.();
+            });
+            elCls.addEventListener('change', refreshTokensPreview);
+            document.addEventListener('keydown', onKeyDown);
+
+            btnSave.addEventListener('click', async () => {
+                hideInlineAlert();
+                const sid = String(elId.value || '').trim();
+                const fullName = String(elName.value || '').trim();
+                const password = String(elPw.value || '').trim() || sid;
+                const selectedClass = normCode(elCls.value);
+                const rawRole = normIdLocal(elRole.value);
+                const safeRole = ALLOWED_STUDENT_ROLES.has(rawRole) ? rawRole : 'medical';
+                const nganhHoc = String(elNganh.value || '').trim();
+                const khoaHoc = String(elKhoa.value || '').trim();
+
+                if (!sid) {
+                    showInlineAlert('<i class="bi bi-x-circle me-1"></i>Vui lòng nhập <b>Mã SV / Tên đăng nhập</b>.');
+                    elId.focus();
+                    return;
+                }
+                if (/\s/.test(sid)) {
+                    showInlineAlert('<i class="bi bi-x-circle me-1"></i>Mã SV / Tên đăng nhập không được chứa khoảng trắng.');
+                    elId.focus();
+                    return;
+                }
+                if (!fullName) {
+                    showInlineAlert('<i class="bi bi-x-circle me-1"></i>Vui lòng nhập <b>Họ và tên</b>.');
+                    elName.focus();
+                    return;
+                }
+                if (!selectedClass || (!isAdmin && !allowedClassSet.has(selectedClass))) {
+                    showInlineAlert('<i class="bi bi-shield-x me-1"></i>Lớp học không hợp lệ hoặc nằm ngoài phạm vi quản lý của bạn.');
+                    return;
+                }
+
+                const origBtnHtml = btnSave.innerHTML;
+                btnSave.disabled = true;
+                btnSave.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span>Đang kiểm tra & lưu...`;
+
+                try {
+                    const { data: existRows, error: checkErr } = await clientDb
+                        .from('users')
+                        .select('student_id, full_name, role, class_code')
+                        .ilike('student_id', escapeLike(sid));
+                    if (checkErr) throw checkErr;
+
+                    const exactDup = (existRows || []).find(r => normIdLocal(r.student_id) === normIdLocal(sid));
+                    if (exactDup) {
+                        showInlineAlert(
+                            `<i class="bi bi-exclamation-octagon me-1"></i>Mã tài khoản <b class="font-monospace">${esc(exactDup.student_id)}</b> đã tồn tại (vai trò: <b>${esc(exactDup.role)}</b>${exactDup.class_code ? `, lớp: <b>${esc(exactDup.class_code)}</b>` : ''}). Không thể tạo trùng hoặc ghi đè.`
+                        );
+                        elId.focus();
+                        return;
+                    }
+
+                    let payload = {
+                        student_id: sid,
+                        full_name: fullName,
+                        password,
+                        role: safeRole,
+                        class_code: selectedClass,
+                        nganh_hoc: nganhHoc || null,
+                        khoa_hoc: khoaHoc || null,
+                        permissions: elAutoView.checked ? currentViewTokens.join(', ') : '',
+                        rbac_config: {
+                            created_by: teacherId,
+                            created_at_rbac: new Date().toISOString()
+                        }
+                    };
+                    if (typeof window.attach_creator_to_new_student_payload === 'function') {
+                        payload = await window.attach_creator_to_new_student_payload(payload);
+                        if (!ALLOWED_STUDENT_ROLES.has(normIdLocal(payload.role))) payload.role = safeRole;
+                    }
+
+                    const { data: inserted, error: insErr } = await clientDb
+                        .from('users')
+                        .insert([payload])
+                        .select('student_id, full_name, role, class_code, nganh_hoc, khoa_hoc, permissions, rbac_config')
+                        .single();
+                    if (insErr) throw insErr;
+
+                    if (Array.isArray(window._rbacUsersCache)) {
+                        const rowToAdd = inserted || payload;
+                        if (!window._rbacUsersCache.some(u => normIdLocal(u.student_id) === normIdLocal(rowToAdd.student_id))) {
+                            window._rbacUsersCache.push(rowToAdd);
+                        }
+                    }
+                    window.reset_strict_teacher_scope_cache?.();
+                    window._adminCreatorCacheTs = 0;
+                    createdCount++;
+
+                    const permNote = elAutoView.checked && currentViewTokens.length > 0
+                        ? ` (đã cấp ${currentViewTokens.length} quyền xem môn)`
+                        : '';
+                    window.show_toast?.(`✅ Đã tạo "${sid}" vào lớp ${selectedClass}${permNote}.`);
+
+                    if (elKeepOpen.checked) {
+                        showInlineAlert(
+                            `<i class="bi bi-check-circle-fill me-1"></i>Đã thêm thành công <b class="font-monospace">${esc(sid)}</b> — <b>${esc(fullName)}</b> vào lớp <b>${esc(selectedClass)}</b>${esc(permNote)}. Tiếp tục nhập sinh viên mới!`,
+                            'success'
+                        );
+                        elId.value = '';
+                        elName.value = '';
+                        elPw.value = '';
+                        elId.focus();
+                    } else {
+                        closeModal();
+                    }
+                } catch (err) {
+                    console.error('[RBAC Add Student] Lỗi lưu sinh viên:', err);
+                    showInlineAlert(`<i class="bi bi-x-octagon me-1"></i>Lỗi lưu sinh viên: ${esc(err?.message || err)}`);
+                } finally {
+                    btnSave.disabled = false;
+                    btnSave.innerHTML = origBtnHtml;
+                }
+            });
+
+            refreshTokensPreview();
+            if (!hasNoClass) setTimeout(() => elId.focus(), 120);
+        };
+
+        window.inject_teacher_add_student_btn = function() {
+            if (!canTeacherAddStudent()) return;
+
+            const ACTIONBAR_STYLE_ID = 'rbac_teacher_actionbar_styles';
+            if (!document.getElementById(ACTIONBAR_STYLE_ID)) {
+                const st = document.createElement('style');
+                st.id = ACTIONBAR_STYLE_ID;
+                st.textContent = `
+                    .rbac-anchor-delegated {
+                        display: none !important;
+                    }
+                    .rbac-teacher-actionbar {
+                        display: grid;
+                        grid-template-columns: 1fr 1fr;
+                        gap: 8px;
+                        flex: 0 0 100%;
+                        width: 100%;
+                        padding: 8px 6px;
+                        background: #1a1d20;
+                        border-bottom: 1px solid #2b3035;
+                        box-sizing: border-box;
+                    }
+                    .rbac-teacher-actionbar .rbac-act-btn {
+                        height: 44px;
+                        border-radius: 12px;
+                        font-size: 0.84rem;
+                        font-weight: 700;
+                        letter-spacing: 0.2px;
+                        display: flex;
+                        align-items: center;
+                        justify-content: center;
+                        gap: 6px;
+                        padding: 0 10px;
+                        white-space: nowrap;
+                        overflow: hidden;
+                        text-overflow: ellipsis;
+                        transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+                        -webkit-tap-highlight-color: transparent;
+                        cursor: pointer;
+                    }
+                    .rbac-teacher-actionbar .rbac-act-btn:active {
+                        transform: scale(0.98);
+                    }
+                    .rbac-teacher-actionbar .rbac-act-btn.is-class {
+                        background: rgba(16, 185, 129, 0.15);
+                        border: 1px solid rgba(16, 185, 129, 0.45);
+                        color: #34d399;
+                    }
+                    .rbac-teacher-actionbar .rbac-act-btn.is-class:hover {
+                        background: rgba(16, 185, 129, 0.25);
+                        border-color: rgba(16, 185, 129, 0.7);
+                        color: #6ee7b7;
+                    }
+                    .rbac-teacher-actionbar .rbac-act-btn.is-student {
+                        background: rgba(14, 165, 233, 0.15);
+                        border: 1px solid rgba(14, 165, 233, 0.45);
+                        color: #38bdf8;
+                    }
+                    .rbac-teacher-actionbar .rbac-act-btn.is-student:hover {
+                        background: rgba(14, 165, 233, 0.25);
+                        border-color: rgba(14, 165, 233, 0.7);
+                        color: #7dd3fc;
+                    }
+                    @media (min-width: 768px) {
+                        .rbac-teacher-actionbar {
+                            display: flex;
+                            justify-content: flex-end;
+                            align-items: center;
+                            gap: 10px;
+                            padding: 10px 14px;
+                            background: transparent;
+                            border-bottom: none;
+                        }
+                        .rbac-teacher-actionbar .rbac-act-btn {
+                            flex: 0 0 auto;
+                            min-width: 195px;
+                            height: 40px;
+                            padding: 0 18px;
+                        }
+                    }
+                `;
+                document.head.appendChild(st);
+            }
+
+            // Dọn nút "+ Thêm SV" kiểu cũ nằm sát cạnh (nếu còn sót)
+            document.querySelectorAll('[data-rbac-add-stu-btn]:not([data-in-actionbar])').forEach(el => el.remove());
+
+            const skipSelector = `#rbac_matrix_studio_modal, #class_subjects_config_modal, #create_class_modal, #rbac_subj_dup_modal, #${MODAL_ID}`;
+            const candidates = Array.from(document.querySelectorAll('button, a')).filter(el => {
+                if (el.hasAttribute('data-rbac-add-stu-btn') || el.hasAttribute('data-rbac-cls-proxy')) return false;
+                if (el.closest(skipSelector)) return false;
+                if (el.dataset.rbacDelegated === '1') return false;
+                if (el.getClientRects().length === 0) return false;
+                const oc = el.getAttribute('onclick') || '';
+                if (oc.includes('open_create_class_modal')) return true;
+                const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                return /tạo\s*lớp\s*&\s*nhập\s*excel/i.test(txt);
+            });
+
+            if (candidates.length === 0) return;
+
+            candidates.forEach(anchor => {
+                const stickyWrap = anchor.closest('.sticky-top');
+                const headerBar = anchor.closest('.d-flex.justify-content-between, .card-header');
+                let insertTarget = anchor.parentElement;
+
+                if (stickyWrap && stickyWrap.getBoundingClientRect().height < 180) {
+                    insertTarget = stickyWrap;
+                } else if (headerBar && headerBar.getBoundingClientRect().height < 140) {
+                    insertTarget = headerBar;
+                }
+
+                if (!insertTarget || !insertTarget.parentElement) return;
+
+                if (insertTarget.nextElementSibling?.matches('[data-rbac-teacher-actionbar]')) {
+                    anchor.dataset.rbacDelegated = '1';
+                    anchor.classList.add('rbac-anchor-delegated');
+                    return;
+                }
+
+                const bar = document.createElement('div');
+                bar.setAttribute('data-rbac-teacher-actionbar', '1');
+                bar.className = 'rbac-teacher-actionbar';
+
+                const isExcelBtn = /excel/i.test(anchor.textContent || '');
+                const clsLabelMobile = isExcelBtn ? 'Tạo lớp / Excel' : 'Tạo lớp mới';
+                const clsLabelDesktop = isExcelBtn ? 'Tạo lớp & Nhập Excel' : 'Tạo lớp học mới';
+
+                const btnClass = document.createElement('button');
+                btnClass.type = 'button';
+                btnClass.setAttribute('data-rbac-cls-proxy', '1');
+                btnClass.className = 'btn rbac-act-btn is-class';
+                btnClass.innerHTML = `<i class="bi ${isExcelBtn ? 'bi-file-earmark-excel-fill' : 'bi-plus-lg'} flex-shrink-0"></i><span class="d-sm-none">${clsLabelMobile}</span><span class="d-none d-sm-inline">${clsLabelDesktop}</span>`;
+                btnClass.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    if (!anchor.disabled) anchor.click();
+                });
+
+                const btnStu = document.createElement('button');
+                btnStu.type = 'button';
+                btnStu.setAttribute('data-rbac-add-stu-btn', '1');
+                btnStu.setAttribute('data-in-actionbar', '1');
+                btnStu.className = 'btn rbac-act-btn is-student';
+                btnStu.innerHTML = `<i class="bi bi-person-plus-fill flex-shrink-0"></i><span class="d-sm-none">Thêm SV</span><span class="d-none d-sm-inline">Thêm sinh viên</span>`;
+                btnStu.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    window.open_teacher_add_student_modal('');
+                });
+
+                bar.appendChild(btnClass);
+                bar.appendChild(btnStu);
+
+                anchor.dataset.rbacDelegated = '1';
+                anchor.classList.add('rbac-anchor-delegated');
+
+                insertTarget.insertAdjacentElement('afterend', bar);
+            });
+        };
+
+        const wrapUserMgmtForBtn = () => {
+            if (typeof window.render_user_management !== 'function' || window.render_user_management._addStuBtnWrapped) return;
+            const orig = window.render_user_management;
+            const wrapped = function(...args) {
+                const res = orig.apply(this, args);
+                Promise.resolve(res).finally(() => {
+                    setTimeout(() => window.inject_teacher_add_student_btn?.(), 80);
+                    setTimeout(() => window.inject_teacher_add_student_btn?.(), 350);
+                });
+                return res;
+            };
+            wrapped._addStuBtnWrapped = true;
+            window.render_user_management = wrapped;
+        };
+
+        let injectTimer = null;
+        const scheduleInject = () => {
+            clearTimeout(injectTimer);
+            injectTimer = setTimeout(() => {
+                wrapUserMgmtForBtn();
+                window.inject_teacher_add_student_btn?.();
+            }, 120);
+        };
+
+        const startObserver = () => {
+            if (window._rbacAddStuBtnObserver || !document.body) return;
+            const observer = new MutationObserver((mutations) => {
+                for (let i = 0; i < mutations.length; i++) {
+                    if (mutations[i].addedNodes && mutations[i].addedNodes.length > 0) {
+                        scheduleInject();
+                        return;
+                    }
+                }
+            });
+            observer.observe(document.body, { childList: true, subtree: true });
+            window._rbacAddStuBtnObserver = observer;
+        };
+
+        wrapUserMgmtForBtn();
+        if (document.body) {
+            startObserver();
+        } else {
+            document.addEventListener('DOMContentLoaded', () => { startObserver(); scheduleInject(); }, { once: true });
+        }
+        setTimeout(() => { wrapUserMgmtForBtn(); window.inject_teacher_add_student_btn?.(); }, 400);
+        setTimeout(() => { wrapUserMgmtForBtn(); window.inject_teacher_add_student_btn?.(); }, 1200);
+    })();
+
+    // 3B. Vẽ danh sách "Chọn lớp được thi"
+    window.render_exam_class_picker_with_guard = async function({
+        containerId,
+        warningBoxId,
+        subjectKey,
+        allClasses = [],
+        selectedClasses = [],
+        onChange = null
+    }) {
+        await window.load_class_subjects_map(true);
+        const scope = await window.get_strict_teacher_scope(true);
+
+        const container = document.getElementById(containerId);
+        if (!container) return;
+
+        const cleanSubj = String(subjectKey || '').trim();
+        const subjName = (window.subjectConfig && window.subjectConfig[cleanSubj]?.name) || cleanSubj || 'môn này';
+
+        const combinedPool = Array.from(new Set([
+            ...(allClasses || []).map(normKey),
+            ...Array.from(scope.managedClasses)
+        ])).filter(c => c && c !== 'ALL' && c !== 'TẤT CẢ').sort();
+
+        const visibleClasses = scope.isAdmin
+            ? combinedPool
+            : combinedPool.filter(cls => scope.managedClasses.has(cls));
+
+        const selectedSet = new Set(
+            (selectedClasses || []).map(normKey).filter(cls => scope.isAdmin || scope.managedClasses.has(cls))
+        );
+
+        if (!scope.isAdmin && visibleClasses.length === 0) {
+            container.innerHTML = `
+                <div class="p-3 rounded-3 text-warning small" style="background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.45);">
+                    <i class="bi bi-shield-lock-fill me-1"></i>
+                    Bạn chưa được phân quyền hoặc chưa tạo lớp nào.
+                </div>`;
+            return;
+        }
+
+        const matchingClasses = [];
+        const otherOwnedClasses = [];
+
+        visibleClasses.forEach(cls => {
+            const clsSubjs = scope.matrix[cls] || window.get_subjects_of_class(cls) || [];
+            if (!cleanSubj || clsSubjs.includes(cleanSubj)) {
+                matchingClasses.push({ cls, clsSubjs, isMismatch: false });
+            } else {
+                otherOwnedClasses.push({ cls, clsSubjs, isMismatch: true });
+            }
+        });
+
+        const buildClassCard = ({ cls, clsSubjs, isMismatch }) => {
+            const checked = selectedSet.has(cls);
+            const pillHtml = isMismatch
+                ? (checked
+                    ? `<span class="pick-pill-tag pick-pill-exception">⚠️ Thi ghép / Ngoại lệ</span>`
+                    : `<span class="pick-pill-tag pick-pill-muted">${clsSubjs.length === 0 ? 'Chưa gán môn' : 'Lớp khác của bạn'}</span>`)
+                : `<span class="badge bg-success bg-opacity-20 text-success border border-success border-opacity-25 rounded-pill" style="font-size:0.68rem;">Lớp của bạn</span>`;
+
+            return `
+            <div class="col-12 col-sm-6">
+                <label class="smart-pick-card d-flex align-items-center justify-content-between gap-2 h-100 ${isMismatch ? 'is-out-of-plan' : ''} ${checked ? 'is-checked' : ''}">
+                    <div class="d-flex align-items-center gap-2 min-w-0">
+                        <input type="checkbox" class="form-check-input m-0 flex-shrink-0 exam-target-cls-chk"
+                               value="${escHtml(cls)}"
+                               data-mismatch="${isMismatch ? '1' : '0'}"
+                               data-no-plan="${clsSubjs.length === 0 ? '1' : '0'}"
+                               ${checked ? 'checked' : ''} style="width:17px; height:17px;">
+                        <span class="fw-bold text-white text-truncate" style="font-size:0.86rem;">${escHtml(cls)}</span>
+                    </div>
+                    <span class="flex-shrink-0 exam-cls-tag-slot">${pillHtml}</span>
+                </label>
+            </div>`;
+        };
+
+        let html = '';
+        if (matchingClasses.length > 0) {
+            html += `
+            <div class="text-info small fw-bold text-uppercase mb-1" style="font-size:0.72rem;">
+                Lớp của bạn học môn ${escHtml(subjName)} (${matchingClasses.length})
+            </div>
+            <div class="row g-2 mb-2">${matchingClasses.map(buildClassCard).join('')}</div>`;
+        }
+        if (otherOwnedClasses.length > 0) {
+            html += `
+            <div class="text-white-50 small fw-bold text-uppercase mt-2 mb-1 pt-2 border-top border-secondary border-opacity-25" style="font-size:0.72rem;">
+                Lớp khác bạn quản lý (Làm mờ — tích nếu cho thi ghép / thi lại)
+            </div>
+            <div class="row g-2">${otherOwnedClasses.map(buildClassCard).join('')}</div>`;
+        }
+        container.innerHTML = html;
+
+        const updateMismatchWarning = () => {
+            const chosenAll = [];
+            const chosenMismatch = [];
+            container.querySelectorAll('.exam-target-cls-chk:checked').forEach(chk => {
+                chosenAll.push(chk.value);
+                if (chk.dataset.mismatch === '1') chosenMismatch.push(chk.value);
+            });
+
+            const warnBox = warningBoxId ? document.getElementById(warningBoxId) : null;
+            if (warnBox) {
+                if (chosenMismatch.length > 0) {
+                    warnBox.style.display = 'block';
+                    warnBox.innerHTML = `
+                        <div class="p-2 px-3 rounded-3 d-flex align-items-start gap-2"
+                             style="background: rgba(245, 158, 11, 0.14); border: 1px solid #f59e0b; font-size: 0.82rem;">
+                            <input type="checkbox" id="${escHtml(warningBoxId)}_confirm_chk"
+                                   class="form-check-input mt-1 flex-shrink-0" style="width:17px; height:17px;">
+                            <label for="${escHtml(warningBoxId)}_confirm_chk" class="text-warning mb-0" style="cursor:pointer;">
+                                <b>Cảnh báo lệch môn:</b> Lớp <b>${escHtml(chosenMismatch.join(', '))}</b> không thuộc môn <b>${escHtml(subjName)}</b>.
+                                Tích vào ô này để xác nhận cho thi ghép / thi lại trước khi Lưu.
+                            </label>
+                        </div>`;
+                } else {
+                    warnBox.style.display = 'none';
+                    warnBox.innerHTML = '';
+                }
+            }
+            if (typeof onChange === 'function') onChange(chosenAll, chosenMismatch);
+        };
+
+        container.querySelectorAll('.exam-target-cls-chk').forEach(chk => {
+            chk.onchange = () => {
+                const isMismatch = chk.dataset.mismatch === '1';
+                const noPlan = chk.dataset.noPlan === '1';
+                const card = chk.closest('.smart-pick-card');
+                card?.classList.toggle('is-checked', chk.checked);
+                if (isMismatch) {
+                    const slot = card?.querySelector('.exam-cls-tag-slot');
+                    if (slot) {
+                        slot.innerHTML = chk.checked
+                            ? `<span class="pick-pill-tag pick-pill-exception">⚠️ Thi ghép / Ngoại lệ</span>`
+                            : `<span class="pick-pill-tag pick-pill-muted">${noPlan ? 'Chưa gán môn' : 'Lớp khác của bạn'}</span>`;
+                    }
+                }
+                updateMismatchWarning();
+            };
+        });
+        updateMismatchWarning();
+    };
+
+    // 3C. Chặn lúc bấm Lưu phòng thi
+    window.validate_exam_class_mismatch_before_save = function(warningBoxId) {
+        const confirmChk = document.getElementById(`${warningBoxId}_confirm_chk`);
+        if (confirmChk && !confirmChk.checked) {
+            window.show_toast?.('⚠️ Vui lòng tích ô xác nhận thi ghép ở dòng cảnh báo màu vàng trước khi Lưu!', true);
+            confirmChk.focus();
+            return false;
+        }
+        return true;
+    };
+})();
