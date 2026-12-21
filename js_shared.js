@@ -462,22 +462,24 @@ vElements.forEach(el => { el.innerHTML = "v2.0 (Supabase Core)"; });
 // 1000 dòng/lần) — trước đây .range(0,9999) vừa dò sai bằng ilike() (rủi ro ký
 // tự %, _) vừa cứng giới hạn 10.000 câu/môn. Trả về {data, error} để không
 // phải sửa lại chỗ gọi.
-window.fetch_all_questions = async function(key) {
-    if (!key || typeof db === 'undefined') return { data: [], error: null };
+// Helper dùng chung tải toàn bộ dòng (tự phân trang vượt mốc 1.000 dòng/lần của Supabase)
+window.fetch_all_rows = async function(tableName, selectCols = '*', buildQuery = null, orderBy = null, ascending = true, pageSize = 1000) {
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    if (!clientDb || !tableName) return { data: [], error: new Error('Thiếu kết nối DB hoặc tên bảng') };
 
-    let targetTable = key.includes('phanxa') ? 'phanxa_questions' : 'questions';
+    const defaultPkMap = { users: 'student_id' };
+    const sortCol = (orderBy === null || orderBy === undefined) ? (defaultPkMap[tableName] || 'id') : orderBy;
+
     let allRows = [];
     let from = 0;
-    const pageSize = 1000;
 
     try {
         while (true) {
-            const { data, error } = await db
-                .from(targetTable)
-                .select('*')
-                .eq('subject_key', key)
-                .range(from, from + pageSize - 1);
+            let query = clientDb.from(tableName).select(selectCols);
+            if (typeof buildQuery === 'function') query = buildQuery(query) || query;
+            if (sortCol) query = query.order(sortCol, { ascending });
 
+            const { data, error } = await query.range(from, from + pageSize - 1);
             if (error) return { data: allRows, error };
             if (!data || data.length === 0) break;
 
@@ -487,9 +489,15 @@ window.fetch_all_questions = async function(key) {
         }
         return { data: allRows, error: null };
     } catch (err) {
-        console.error("Lỗi khi tải câu hỏi cho key:", key, err);
+        console.error(`Lỗi phân trang bảng ${tableName}:`, err);
         return { data: allRows, error: err };
     }
+};
+
+window.fetch_all_questions = async function(key) {
+    if (!key || (typeof db === 'undefined' && !window._supabase)) return { data: [], error: null };
+    let targetTable = key.includes('phanxa') ? 'phanxa_questions' : 'questions';
+    return window.fetch_all_rows(targetTable, '*', q => q.eq('subject_key', key), 'id', true);
 };
 
 // Hàm trả về danh sách các subject_key Phản xạn hợp lệ của User
@@ -849,17 +857,46 @@ window.trigger_screenshot_warning = function() {
     window.offense_count = (window.offense_count || 0) + 1;
     if (typeof window.play_sound === 'function') window.play_sound('error');
 
-    // Ghi nhận trạng thái lên phòng thi thật nếu đang thi
+    // Ghi nhận cứng screenshot_count & offense_count lên DB (không mất khi client_status bị ghi đè)
     if (!isExempt && window.is_study_mode === false && !window._is_exam_submitting_or_done && window.proctoring_state?.exam_code && window.current_student_id) {
         try {
             const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+            const examCodeNow = window.proctoring_state.exam_code;
+            const sidNow = String(window.current_student_id).trim();
             if (clientDb) {
-                clientDb.from('exam_results')
-                    .update({ client_status: `CHỤP MÀN HÌNH x${window.screenshot_count} (VP:${window.offense_count})` })
-                    .eq('exam_code', window.proctoring_state.exam_code)
-                    .ilike('student_id', String(window.current_student_id).trim())
-                    .eq('is_submitted', false)
-                    .then(() => {});
+                (async () => {
+                    try {
+                        const { data: curRow } = await clientDb
+                            .from('exam_results')
+                            .select('screenshot_count, offense_count')
+                            .eq('exam_code', examCodeNow)
+                            .ilike('student_id', sidNow)
+                            .eq('is_submitted', false)
+                            .maybeSingle();
+
+                        const dbSs = Number(curRow?.screenshot_count) || 0;
+                        const dbOff = Number(curRow?.offense_count) || 0;
+                        const nextSs = Math.max(window.screenshot_count || 0, dbSs + 1);
+                        const nextOff = Math.max(window.offense_count || 0, dbOff + 1);
+
+                        window.screenshot_count = nextSs;
+                        window.offense_count = nextOff;
+
+                        const { error: updErr } = await clientDb
+                            .from('exam_results')
+                            .update({
+                                screenshot_count: nextSs,
+                                offense_count: nextOff,
+                                client_status: `CHỤP MÀN HÌNH x${nextSs} (VP:${nextOff})`
+                            })
+                            .eq('exam_code', examCodeNow)
+                            .ilike('student_id', sidNow)
+                            .eq('is_submitted', false);
+                        if (updErr) console.warn("Lỗi lưu screenshot_count:", updErr.message);
+                    } catch (err) {
+                        console.warn("Lỗi đồng bộ chụp màn hình:", err?.message || err);
+                    }
+                })();
             }
         } catch (e) {}
     }
@@ -2515,13 +2552,14 @@ window.fetch_admin_history = async function() {
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
         const tenDaysAgoMs = todayStart - (9 * 86400000);
 
-        // 1. Tải song song: Danh bạ Users + Bảng Lớp + Bảng Đề thi (kèm status, auto_open, auto_close) + Lịch sử Ôn tập + Kết quả Thi thật
+        // 1. Tải song song: dùng fetch_all_rows cho các bảng lớn để vượt mốc 1.000 dòng
+        const tenDaysAgoIso = new Date(tenDaysAgoMs).toISOString();
         const [usersRes, classesRes, examsRes, studyRes, examResultsRes] = await Promise.all([
-            clientDb.from('users').select('student_id, full_name, class_code, role'),
+            window.fetch_all_rows('users', 'student_id, full_name, class_code, role', null, 'student_id', true),
             clientDb.from('classes').select('class_code, class_name'),
             clientDb.from('online_exams').select('exam_code, exam_name, subject_key, status, auto_open, auto_close, created_at'),
-            clientDb.from('study_logs').select('*').limit(1000),
-            clientDb.from('exam_results').select('*').limit(1000)
+            window.fetch_all_rows('study_logs', '*', q => q.gte('created_at', tenDaysAgoIso), 'id', false),
+            window.fetch_all_rows('exam_results', '*', null, 'id', false)
         ]);
 
         // 2. Xây dựng Từ điển Sinh viên & Tập hợp Lớp
@@ -4298,7 +4336,7 @@ window.render_user_management = async function() {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
         const [{ data: classes, error: errC }, { data: users, error: errU }] = await Promise.all([
             clientDb.from('classes').select('*').order('class_code', { ascending: true }),
-            clientDb.from('users').select('student_id, password, full_name, role, permissions, inventory, class_code')
+            window.fetch_all_rows('users', 'student_id, password, full_name, role, permissions, inventory, class_code', null, 'student_id', true)
         ]);
         if (errC) throw errC;
         if (errU) throw errU;
@@ -5065,10 +5103,13 @@ window.remove_class = function(classCode) {
 
                     // 3. Gỡ tham chiếu lớp trong rbac_config VÀ cột rbac_class_subject_matrix của cán bộ/GV
                     try {
-                        const { data: allUsers } = await clientDb
-                            .from('users')
-                            .select('student_id, role, rbac_config, rbac_class_subject_matrix')
-                            .range(0, 4999);
+                        const { data: allUsers } = await window.fetch_all_rows(
+                            'users',
+                            'student_id, role, rbac_config, rbac_class_subject_matrix',
+                            null,
+                            'student_id',
+                            true
+                        );
 
                         const removeClassFromMatrix = (rawMatrix) => {
                             let obj = rawMatrix;
@@ -5691,12 +5732,27 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
         const studentIdsUpper = studentIdsRaw.map(id => id.toUpperCase());
         const allPossibleIds = [...new Set([...studentIdsRaw, ...studentIdsLower, ...studentIdsUpper])];
 
-        // 2. Lấy toàn bộ kết quả thi
-        const { data: examResults, error: errResults } = await clientDb
-            .from('exam_results')
-            .select('exam_code, student_id, score, is_submitted, client_status, submitted_at')
-            .in('student_id', allPossibleIds);
-        if (errResults) throw errResults;
+        // 2. Lấy toàn bộ kết quả thi (chia lô ID + phân trang tránh cắt 1000 dòng & kéo thêm cột giám sát)
+        const examResults = [];
+        const idChunkSize = 150;
+        const pageSize = 1000;
+        for (let i = 0; i < allPossibleIds.length; i += idChunkSize) {
+            const idChunk = allPossibleIds.slice(i, i + idChunkSize);
+            let fromRes = 0;
+            while (true) {
+                const { data: pageRows, error: errResults } = await clientDb
+                    .from('exam_results')
+                    .select('id, exam_code, student_id, score, is_submitted, is_absent, is_locked, client_status, submitted_at, offense_count, away_time, screenshot_count')
+                    .in('student_id', idChunk)
+                    .order('id', { ascending: true })
+                    .range(fromRes, fromRes + pageSize - 1);
+                if (errResults) throw errResults;
+                if (!pageRows || pageRows.length === 0) break;
+                examResults.push(...pageRows);
+                if (pageRows.length < pageSize) break;
+                fromRes += pageSize;
+            }
+        }
 
         // 3. Mốc thời gian nộp bài sớm nhất
         let earliestSubmitMap = {};
@@ -5815,8 +5871,30 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
                 let info = examInfoMap[ex.exam_code];
                 let rec = myScores.find(r => r.exam_code === ex.exam_code);
 
-                if (rec && (rec.is_submitted || rec.score !== null)) {
-                    let numScore = parseFloat(rec.score);
+                // Tổng hợp lưu ý giám sát (Rời tab & Chụp MH) cho từng đề thi
+                let warnTags = [];
+                if (rec) {
+                    let rawSt = String(rec.client_status || '');
+                    let ssMatch = rawSt.match(/CHỤP MÀN HÌNH\s*x(\d+)/i);
+                    let parsedSs = ssMatch ? (parseInt(ssMatch[1], 10) || 1) : (rawSt.includes('CHỤP MÀN HÌNH') ? 1 : 0);
+                    let ssCount = Math.max(Number(rec.screenshot_count) || 0, parsedSs);
+                    let offenses = Number(rec.offense_count) || 0;
+                    let away = Number(rec.away_time) || 0;
+                    if (offenses > 0 || away > 0) warnTags.push(`Rời tab x${offenses} (${away}s)`);
+                    if (ssCount > 0) warnTags.push(`Chụp MH x${ssCount}`);
+                }
+                let warnExtra = warnTags.length > 0 ? `, ${warnTags.join(', ')}` : '';
+                let numScore = (rec && rec.score !== null && rec.score !== undefined && rec.score !== '') ? parseFloat(rec.score) : NaN;
+
+                if (rec && rec.is_locked) {
+                    if (studyLabel && scoreCols[info.assignedSlot] === '') scoreCols[info.assignedSlot] = studyLabel;
+                    noteDetails.push(`${info.displayLabel}: Khóa máy (${info.dateStr})${warnExtra}`);
+                    extraExamCols.push("Khóa máy");
+                } else if (rec && rec.is_absent === true && numScore !== -1) {
+                    if (studyLabel && scoreCols[info.assignedSlot] === '') scoreCols[info.assignedSlot] = studyLabel;
+                    noteDetails.push(`${info.displayLabel}: Đình chỉ (${info.dateStr})${warnExtra}`);
+                    extraExamCols.push("Đình chỉ");
+                } else if (rec && (rec.is_submitted || rec.score !== null)) {
                     let studentExamTime = rec.submitted_at ? formatExamDate(rec.submitted_at) : info.dateStr;
 
                     if (!isNaN(numScore) && numScore >= 0) {
@@ -5824,21 +5902,30 @@ window.run_export_class_scores_excel = async function(classCode, uploadedRoster 
                         validScoresList.push(numScore);
                         scoreCols[info.assignedSlot] = numScore;
 
-                        let isForced = (rec.client_status && String(rec.client_status).includes('Đã thu bài'));
+                        let isForced = (rec.client_status && (String(rec.client_status).includes('Đã thu bài') || String(rec.client_status).includes('THU BÀI')));
                         let statusExtra = isForced ? ', Thu bài' : '';
 
-                        noteDetails.push(`${info.displayLabel}: ${studentExamTime}, ${info.durationStr}${statusExtra}`);
+                        noteDetails.push(`${info.displayLabel}: ${studentExamTime}, ${info.durationStr}${statusExtra}${warnExtra}`);
                         extraExamCols.push(numScore);
                     } else if (numScore === -1) {
-                        noteDetails.push(`${info.displayLabel}: Vắng thi (${info.dateStr})`);
-                        extraExamCols.push("Vắng (-1)");
+                        // Ưu tiên trạng thái cố định (Nghỉ học / Bảo lưu / Chuyển điểm) nếu có; ngược lại ghi "Vắng" (bỏ "-1")
+                        if (studyLabel) {
+                            if (scoreCols[info.assignedSlot] === '') scoreCols[info.assignedSlot] = studyLabel;
+                            noteDetails.push(`${info.displayLabel}: ${studyLabel} (${info.dateStr})${warnExtra}`);
+                            extraExamCols.push(studyLabel);
+                        } else {
+                            noteDetails.push(`${info.displayLabel}: Vắng (${info.dateStr})${warnExtra}`);
+                            extraExamCols.push("Vắng");
+                        }
                     } else {
                         if (studyLabel && scoreCols[info.assignedSlot] === '') scoreCols[info.assignedSlot] = studyLabel;
+                        if (warnTags.length > 0) noteDetails.push(`${info.displayLabel}: Chưa có điểm${warnExtra}`);
                         extraExamCols.push(studyLabel || "");
                     }
                 } else {
                     // Chưa dự thi: nếu có trạng thái cố định thì điền chữ (không ảnh hưởng TB / tăng dần)
                     if (studyLabel && scoreCols[info.assignedSlot] === '') scoreCols[info.assignedSlot] = studyLabel;
+                    if (warnTags.length > 0) noteDetails.push(`${info.displayLabel}: Chưa nộp${warnExtra}`);
                     extraExamCols.push(studyLabel || "");
                 }
             });
@@ -6500,8 +6587,18 @@ window.preview_import_class_scores = async function(input, classCode) {
                 continue;
             }
 
-            let numScore = parseFloat(scoreStr);
-            if (isNaN(numScore) || numScore < -1 || numScore > 10) {
+            // Nhận diện chữ "Vắng" (chuẩn hóa không dấu, không phân biệt hoa/thường) -> quy về -1
+            let normScoreText = scoreStr
+                .toLowerCase()
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .replace(/đ/g, 'd')
+                .replace(/\s+/g, ' ')
+                .trim();
+            let isAbsentText = ['vang', 'vang thi', 'vang mat', 'vang (-1)'].includes(normScoreText);
+
+            let numScore = isAbsentText ? -1 : Number(scoreStr);
+            if (!isAbsentText && (isNaN(numScore) || !isFinite(numScore) || (numScore < 0 && numScore !== -1) || numScore > 10)) {
                 let reason = `Điểm không hợp lệ ("${rawScoreCell}")`;
                 errorRecords.push({ row: excelRowNum, student_id: rawMaSV, full_name: rawFullName, reason });
                 previewHtmlRows.push(`
@@ -6516,7 +6613,9 @@ window.preview_import_class_scores = async function(input, classCode) {
                 continue;
             }
 
-            // ✅ HỢP LỆ HOÀN TOÀN
+            let isAbsentRecord = (numScore === -1);
+
+            // ✅ HỢP LỆ HOÀN TOÀN (giữ nguyên cấu trúc dữ liệu gửi lên confirm_import_class_scores)
             validRecords.push({
                 student_id: String(matchedUser.student_id).trim().toLowerCase(),
                 display_id: matchedUser.student_id,
@@ -6524,15 +6623,27 @@ window.preview_import_class_scores = async function(input, classCode) {
                 score: numScore
             });
 
-            previewHtmlRows.push(`
-                <tr>
-                    <td class="text-center">${excelRowNum}</td>
-                    <td class="font-monospace text-info fw-bold">${matchedUser.student_id}</td>
-                    <td class="text-white">${matchedUser.full_name}</td>
-                    <td class="text-center fw-bold text-success">${numScore}</td>
-                    <td class="text-success"><i class="bi bi-check-circle-fill me-1"></i> Khớp Mã SV, Họ tên & Lớp ${classCode}</td>
-                </tr>
-            `);
+            if (isAbsentRecord) {
+                previewHtmlRows.push(`
+                    <tr>
+                        <td class="text-center">${excelRowNum}</td>
+                        <td class="font-monospace text-info fw-bold">${matchedUser.student_id}</td>
+                        <td class="text-white">${matchedUser.full_name}</td>
+                        <td class="text-center fw-bold text-warning">Vắng</td>
+                        <td class="text-warning"><i class="bi bi-person-x-fill me-1"></i> Hợp lệ — ghi nhận Vắng (lưu -1 vào hệ thống)</td>
+                    </tr>
+                `);
+            } else {
+                previewHtmlRows.push(`
+                    <tr>
+                        <td class="text-center">${excelRowNum}</td>
+                        <td class="font-monospace text-info fw-bold">${matchedUser.student_id}</td>
+                        <td class="text-white">${matchedUser.full_name}</td>
+                        <td class="text-center fw-bold text-success">${numScore}</td>
+                        <td class="text-success"><i class="bi bi-check-circle-fill me-1"></i> Khớp Mã SV, Họ tên & Lớp ${classCode}</td>
+                    </tr>
+                `);
+            }
         }
 
         window._import_scores_preview_state = {
@@ -6677,24 +6788,143 @@ window.export_single_exam_scores = async function() {
             return 0; 
         });
 
-        // 3. Ráp cấu trúc 17 cột cực chuẩn
+        // 3. Kéo kết quả mới nhất từ exam_results & hồ sơ học tập từ users (tự phân trang tránh cắt 1000 dòng)
+        const pageSize = 1000;
+
+        let freshResults = [];
+        let fromRes = 0;
+        while (true) {
+            const { data: pageRows, error: pageErr } = await clientDb
+                .from('exam_results')
+                .select('student_id, score, is_submitted, is_absent, is_locked, offense_count, away_time, screenshot_count, client_status')
+                .eq('exam_code', examCode)
+                .order('id', { ascending: true })
+                .range(fromRes, fromRes + pageSize - 1);
+            if (pageErr) throw pageErr;
+            if (!pageRows || pageRows.length === 0) break;
+            freshResults = freshResults.concat(pageRows);
+            if (pageRows.length < pageSize) break;
+            fromRes += pageSize;
+        }
+
+        const resultMap = {};
+        freshResults.forEach(r => {
+            if (r.student_id) {
+                resultMap[String(r.student_id).trim().toLowerCase()] = r;
+            }
+        });
+
+        let freshUsers = [];
+        let fromUsr = 0;
+        while (true) {
+            const { data: usrRows, error: usrErr } = await clientDb
+                .from('users')
+                .select('student_id, ngay_sinh, khoa_hoc, nganh_hoc, thoi_diem_dang_ky, study_status, study_note')
+                .order('student_id', { ascending: true })
+                .range(fromUsr, fromUsr + pageSize - 1);
+            if (usrErr) throw usrErr;
+            if (!usrRows || usrRows.length === 0) break;
+            freshUsers = freshUsers.concat(usrRows);
+            if (usrRows.length < pageSize) break;
+            fromUsr += pageSize;
+        }
+
+        const userMap = {};
+        freshUsers.forEach(usr => {
+            if (usr.student_id) {
+                userMap[String(usr.student_id).trim().toLowerCase()] = usr;
+            }
+        });
+
+        // Tái sử dụng metadata & bộ chuẩn hóa từ Module Điểm danh
+        const normStudyStatus = (raw) => {
+            if (typeof window._rcNormStatus === 'function') return window._rcNormStatus(raw);
+            const v = String(raw || '').trim().toLowerCase();
+            return ['dropped', 'reserved', 'credit_transfer'].includes(v) ? v : 'active';
+        };
+        const statusMeta = window._STUDY_STATUS_META || {
+            dropped: { label: 'Nghỉ học' },
+            reserved: { label: 'Bảo lưu' },
+            credit_transfer: { label: 'Chuyển điểm' }
+        };
+
+        // 4. Ráp cấu trúc 17 cột (ghi trạng thái học tập + lưu ý giám sát vào cột cuối "Ghi chú")
         let exportData = [];
         let submittedCount = 0;
+        let flaggedCount = 0;
 
         students.forEach((u, index) => {
-            let score = window.current_troubleshoot_submitted[u.id];
-            let hasScore = (score !== undefined && score !== null);
-            if (hasScore) submittedCount++;
+            const uid = String(u.id || '').trim().toLowerCase();
+            const rec = resultMap[uid];
+            const uInfo = userMap[uid] || {};
+
+            const studyStatus = normStudyStatus(uInfo.study_status);
+            const isSpecialStatus = studyStatus !== 'active';
+            const studyNote = String(uInfo.study_note || '').trim();
+            const specialLabel = isSpecialStatus
+                ? (statusMeta[studyStatus]?.label || studyStatus) + (studyNote ? ` (${studyNote})` : '')
+                : '';
+
+            const hasNumScore = Boolean(
+                rec && rec.score !== null && rec.score !== undefined && rec.score !== '' && !isNaN(Number(rec.score))
+            );
+            const numScore = hasNumScore ? Number(rec.score) : null;
+            const isMarkedAbsent = Boolean(rec && hasNumScore && numScore === -1);
+            const isActuallySub = Boolean(
+                rec && rec.is_submitted === true && hasNumScore && numScore !== -1 && !rec.is_absent && !rec.is_locked
+            );
+
+            if (isActuallySub) submittedCount++;
+
+            // Chỉ số giám sát
+            const rawStatus = String(rec?.client_status || '');
+            const ssMatch = rawStatus.match(/CHỤP MÀN HÌNH\s*x(\d+)/i);
+            const parsedSs = ssMatch ? (parseInt(ssMatch[1], 10) || 1) : (rawStatus.includes('CHỤP MÀN HÌNH') ? 1 : 0);
+            const ssCount = Math.max(Number(rec?.screenshot_count) || 0, parsedSs);
+            const offenses = Number(rec?.offense_count) || 0;
+            const away = Number(rec?.away_time) || 0;
+            if (offenses > 0 || away > 0 || ssCount > 0) flaggedCount++;
+
+            // Dựng cột "Ghi chú" khớp ưu tiên của open_roll_call_modal
+            const notes = [];
+            if (isActuallySub) {
+                if (rawStatus.includes('Đã thu bài') || rawStatus.includes('THU BÀI')) {
+                    notes.push('Đã thu bài');
+                }
+                if (isSpecialStatus) {
+                    notes.push(specialLabel);
+                }
+            } else if (isSpecialStatus) {
+                // Nghỉ học / Bảo lưu / Chuyển điểm ưu tiên hiển thị thay vì Vắng
+                notes.push(specialLabel);
+            } else if (!rec || isMarkedAbsent) {
+                notes.push('Vắng');
+            } else if (rec.is_locked) {
+                notes.push('Khóa máy');
+            } else if (rec.is_absent === true) {
+                notes.push('Đình chỉ');
+            } else if (rec.is_submitted === true) {
+                notes.push('Chưa có điểm');
+            } else {
+                notes.push('Chưa nộp bài');
+            }
+
+            if (offenses > 0 || away > 0) {
+                notes.push(`Rời tab x${offenses} (${away}s)`);
+            }
+            if (ssCount > 0) {
+                notes.push(`Chụp MH x${ssCount}`);
+            }
 
             // Tách Họ và Tên
             let parts = (u.name || "").trim().split(' ');
             let ten = parts.length > 0 ? parts.pop() : "";
             let ho = parts.join(' ');
 
-            // Trải điểm vào đúng cột, các cột khác để rỗng
+            // Trải điểm vào đúng cột, các cột khác để rỗng (không điền -1)
             let scoreCols = { 'C': '', 'K1': '', 'K2': '', 'K3': '', 'K4': '', 'K5': '', 'THI': '' };
-            if (hasScore) {
-                scoreCols[loai] = Number(score);
+            if (isActuallySub) {
+                scoreCols[loai] = numScore;
             }
 
             exportData.push({
@@ -6702,10 +6932,10 @@ window.export_single_exam_scores = async function() {
                 "Mã sinh viên": u.rawId ? String(u.rawId).trim().toUpperCase() : String(u.id).trim(),
                 "Họ": ho,
                 "Tên": ten,
-                "Ngày sinh": "",
-                "Khóa học": "",
-                "Ngành học": "",
-                "Thời điểm đăng ký": "",
+                "Ngày sinh": uInfo.ngay_sinh || "",
+                "Khóa học": uInfo.khoa_hoc || "",
+                "Ngành học": uInfo.nganh_hoc || "",
+                "Thời điểm đăng ký": uInfo.thoi_diem_dang_ky || "",
                 "Lần học": 1,
                 "Điểm CC": scoreCols['C'],
                 "Điểm KT1": scoreCols['K1'],
@@ -6714,32 +6944,34 @@ window.export_single_exam_scores = async function() {
                 "Điểm KT4": scoreCols['K4'],
                 "Điểm KT5": scoreCols['K5'],
                 "Điểm QTHT": scoreCols['THI'],
-                "Ghi chú": hasScore ? "" : "Vắng"
+                "Ghi chú": notes.join(' | ')
             });
         });
 
         if (exportData.length === 0) return alert("Không có danh sách sinh viên nào để xuất!");
 
-        // 4. Xuất file bằng SheetJS
+        // 5. Xuất file bằng SheetJS
         if (typeof XLSX === 'undefined') return alert("Thư viện Excel (SheetJS) chưa được nạp!");
 
         const ws = XLSX.utils.json_to_sheet(exportData);
         const wb = XLSX.utils.book_new();
-        
+
         let safeExamCode = examCode.replace(/[\/\\?%*:|"<>]/g, '-');
         let safeSheetName = ("Diem_" + safeExamCode).substring(0, 31);
         XLSX.utils.book_append_sheet(wb, ws, safeSheetName);
-        
-        // Định dạng độ rộng cột y hệt code xuất chuẩn của thầy
+
+        // Định dạng độ rộng đủ cả 17 cột (mở rộng cột "Ghi chú" để không bị cắt chữ)
         ws['!cols'] = [
-            { wch: 5 }, { wch: 15 }, { wch: 25 }, { wch: 10 }, 
-            { wch: 12 }, { wch: 15 }, { wch: 20 }, { wch: 20 }, { wch: 8 }
+            { wch: 5 }, { wch: 15 }, { wch: 25 }, { wch: 10 },
+            { wch: 12 }, { wch: 15 }, { wch: 20 }, { wch: 20 }, { wch: 8 },
+            { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 10 },
+            { wch: 40 }
         ];
 
         XLSX.writeFile(wb, `Bang_Diem_${safeExamCode}.xlsx`);
 
         if (typeof window.show_toast === 'function') {
-            window.show_toast(`✅ Tải biểu mẫu thành công! (Phát hiện ${submittedCount} bài nộp ở cột ${loai === 'THI' ? 'QTHT' : loai})`, false);
+            window.show_toast(`✅ Tải biểu mẫu thành công! (${submittedCount} bài có điểm ở cột ${loai === 'THI' ? 'QTHT' : loai} · ${flaggedCount} SV có lưu ý giám sát)`, false);
         }
 
     } catch (err) {
@@ -9653,8 +9885,14 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
             window._cached_ts_exam = examCode;
         }
 
+        if (window._ts_screenshot_exam !== examCode) {
+            window._ts_screenshot_map = {};
+            window._ts_screenshot_exam = examCode;
+            savedCheckedIds = [];
+        }
+
         const { data: results, error: errResults } = await clientDb.from('exam_results')
-            .select('student_id, score, is_submitted, is_absent, is_locked, client_status, offense_count, away_time, progress, submitted_at')
+            .select('student_id, score, is_submitted, is_absent, is_locked, client_status, offense_count, away_time, screenshot_count, progress, submitted_at')
             .eq('exam_code', examCode);
             
         if (errResults) throw errResults; 
@@ -9678,10 +9916,11 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
                     }
                 }
                 
-                // 🌟 NHẬN DỮ LIỆU: Đưa r.progress và r.submitted_at vào bộ nhớ
+                // 🌟 NHẬN DỮ LIỆU: Đưa thêm r.screenshot_count vào bộ nhớ
                 window.current_troubleshoot_sync[sId] = { 
                     offenses: r.offense_count || 0, 
                     away: r.away_time || 0, 
+                    screenshots: Number(r.screenshot_count) || 0,
                     client_status: r.client_status || 'OFFLINE',
                     progress: r.progress || 0,
                     submitted_at: r.submitted_at || null
@@ -9690,7 +9929,7 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
         }
         
         let searchInput = document.getElementById('ctrl_search_student');
-        window.render_troubleshoot_list(searchInput ? searchInput.value : ""); 
+        window.render_troubleshoot_list(searchInput ? searchInput.value : "", savedCheckedIds); 
     } catch(err) {
         if(listContainer) listContainer.innerHTML = `<div class="text-danger p-3 text-center fw-bold">LỖI KẾT NỐI: ${err.message}</div>`;
     }
@@ -9699,9 +9938,12 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
 // =========================================================================
 // 🎨 ADMIN: VẼ GIAO DIỆN DANH SÁCH (TÍCH HỢP ĐIỂM DANH & CẢNH BÁO CHỤP MÀN HÌNH)
 // =========================================================================
-window.render_troubleshoot_list = function(searchQuery) {
+window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
     let listContainer = document.getElementById('troubleshoot_student_list');
     if(!listContainer || !window.current_troubleshoot_users) return;
+    if (!Array.isArray(savedCheckedIds)) {
+        savedCheckedIds = Array.from(listContainer.querySelectorAll('.troubleshoot-chk:checked')).map(cb => cb.value.toLowerCase());
+    }
 
     window._ts_screenshot_map = window._ts_screenshot_map || {};
 
@@ -9718,16 +9960,20 @@ window.render_troubleshoot_list = function(searchQuery) {
         let isMarkedAbsent = isSub && Number(score) === -1;
         let isActuallySub = isSub && Number(score) !== -1;
         let isStarted = window.current_troubleshoot_started.includes(u.id);
-        let sync = window.current_troubleshoot_sync[u.id] || { client_status: 'OFFLINE' };
+        let sync = window.current_troubleshoot_sync[u.id] || { client_status: 'OFFLINE', screenshots: 0 };
 
+        let dbSsCount = Number(sync.screenshots) || 0;
         let rawSt = String(sync.client_status || '');
         let isSsStatus = rawSt.includes('CHỤP MÀN HÌNH');
         let ssMatch = rawSt.match(/CHỤP MÀN HÌNH\s*x(\d+)/i);
+        if (dbSsCount > 0) {
+            window._ts_screenshot_map[u.id] = Math.max(window._ts_screenshot_map[u.id] || 0, dbSsCount);
+        }
         if (ssMatch) {
             window._ts_screenshot_map[u.id] = Math.max(window._ts_screenshot_map[u.id] || 0, parseInt(ssMatch[1], 10) || 1);
         } else if (isSsStatus && !window._ts_screenshot_map[u.id]) {
             window._ts_screenshot_map[u.id] = 1;
-        } else if (!isStarted && !isSub && !isPunished) {
+        } else if (dbSsCount === 0 && !isStarted && !isSub && !isPunished) {
             delete window._ts_screenshot_map[u.id]; // Tự xóa vết nếu Admin đã Reset bài
         }
 
@@ -9807,7 +10053,7 @@ window.render_troubleshoot_list = function(searchQuery) {
         
         let safeName = u.name.replace(/'/g, "\\'");
         let safeExamCode = window.current_troubleshoot_exam || '';
-        let ssCount = (window._ts_screenshot_map && window._ts_screenshot_map[u.id]) || 0;
+        let ssCount = Math.max(Number(u.sync.screenshots) || 0, (window._ts_screenshot_map && window._ts_screenshot_map[u.id]) || 0);
 
         let hasStrangeBehavior = (u.sync.offenses > 0 || u.sync.client_status === 'AWAY' || ssCount > 0) && !u.isActuallySub && !u.isPunished && !u.isMarkedAbsent;
 
@@ -9821,8 +10067,17 @@ window.render_troubleshoot_list = function(searchQuery) {
             warningBadge = tabWarn + ssWarn;
             borderClass = 'border-danger shadow';
             customStyle = `background: linear-gradient(90deg, rgba(153, 27, 27, 0.36) 0%, rgba(24, 27, 32, 0.96) 100%) !important; box-shadow: 0 0 14px rgba(239, 68, 68, 0.3); border: 1.5px solid #f87171 !important; transition: 0.2s;`;
-        } else if (ssCount > 0 && u.isActuallySub) {
-            warningBadge = `<span class="badge ms-2 px-2 py-1" style="background: #dc2626; color: #ffffff; border: 1px solid #fca5a5; font-size: 0.72rem; font-weight: 800;"><i class="bi bi-camera-fill me-1"></i>Chụp MH x${ssCount}</span>`;
+        } else if (u.isActuallySub && (u.sync.offenses > 0 || u.sync.away > 0 || ssCount > 0)) {
+            let tabWarn = (u.sync.offenses > 0 || u.sync.away > 0)
+                ? `<span class="badge ms-2 px-2 py-1" style="background: #facc15; color: #090d16; border: 1px solid #fef08a; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.2px; box-shadow: 0 2px 6px rgba(0,0,0,0.45);"><i class="bi bi-exclamation-triangle-fill me-1"></i>Rời tab x${u.sync.offenses} (${u.sync.away}s)</span>`
+                : '';
+            let ssWarn = ssCount > 0
+                ? `<span class="badge ms-2 px-2 py-1" style="background: #dc2626; color: #ffffff; border: 1px solid #fca5a5; font-size: 0.72rem; font-weight: 800; box-shadow: 0 2px 6px rgba(0,0,0,0.45);"><i class="bi bi-camera-fill me-1"></i>Chụp MH x${ssCount}</span>`
+                : '';
+            warningBadge = tabWarn + ssWarn;
+            let accentColor = ssCount > 0 ? '#f87171' : '#f59e0b';
+            let bgTint = ssCount > 0 ? 'rgba(153, 27, 27, 0.26)' : 'rgba(180, 83, 9, 0.20)';
+            customStyle = `background: linear-gradient(90deg, ${bgTint} 0%, rgba(24, 27, 32, 0.96) 100%) !important; border: 1.5px solid ${accentColor} !important; transition: 0.2s;`;
         }
 
         let progressPct = u.isActuallySub ? 100 : (u.sync.progress || 0);
@@ -14036,6 +14291,7 @@ window.save_student_study_status = async function() {
 window._rcGetActorId = function() {
     // Nếu js_shared.js dùng tên biến khác khi gọi admin_update_exam_score, thay vào dòng đầu bên dưới
     const candidates = [
+        typeof window.current_student_id !== 'undefined' ? window.current_student_id : '',
         typeof currentUser !== 'undefined' ? currentUser?.student_id : '',
         typeof window.currentUser !== 'undefined' ? window.currentUser?.student_id : '',
         typeof window.current_user !== 'undefined' ? window.current_user?.student_id : '',
