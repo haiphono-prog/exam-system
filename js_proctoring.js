@@ -40,24 +40,208 @@ function check_fullscreen() {
 }
 
 // =========================================================================
-// 💾 CƠ CHẾ LƯU NHÁP TỰ ĐỘNG (AUTO-SAVE) & HỒI SINH
+// 💾 CƠ CHẾ LƯU NHÁP TỰ ĐỘNG HỢP NHẤT (LOCAL 0ms + CLOUD 25s) & HỒI SINH
 // =========================================================================
-window.auto_save_exam_draft = function() {
-    if (!window.proctoring_state.is_active || !window.proctoring_state.exam_code) return;
-    if (!window.questions || window.questions.length === 0) return;
+window.auto_save_exam_draft = async function(forceCloud = false) {
+    if (window._is_exam_submitting_or_done || window.is_force_submitting || document.getElementById('glass_result_overlay')) return;
+    if (window.is_study_mode !== false || !window.is_exam_started) return;
+    if (!window.proctoring_state || !window.proctoring_state.exam_code) return;
+    if (!Array.isArray(window.questions) || window.questions.length === 0) return;
 
-    let draftData = {
-        time_left: window.time_left,
-        saved_at: new Date().getTime(), // 🌟 LƯU LẠI CHÍNH XÁC MỐC GIỜ LÚC THOÁT RA
-        questions_state: window.questions.map(q => ({
+    let examCode = window.proctoring_state.exam_code;
+    let studentId = String(window.current_student_id || 'guest').trim() || 'guest';
+    let draftKey = `exam_draft_${studentId}_${examCode}`;
+
+    let rawQuestions = window.questions;
+    let hasAnswerKey = rawQuestions.length > 0 && rawQuestions.every(q =>
+        q && (
+            (q.a !== undefined && q.a !== null && String(q.a).trim() !== '') ||
+            (q.answer !== undefined && q.answer !== null && String(q.answer).trim() !== '')
+        )
+    );
+    let hasEval = hasAnswerKey && typeof window.evaluate_single_exam_question === 'function';
+    let totalQ = rawQuestions.length;
+    let doneQ = 0;
+    let correctQ = 0;
+    let qs = [];
+    let questionsState = [];
+
+    rawQuestions.forEach(q => {
+        let ev = hasEval ? window.evaluate_single_exam_question(q, null) : null;
+        let isDone = ev
+            ? Boolean(ev.isDone)
+            : Boolean(q.done || (Array.isArray(q.ans_user) ? q.ans_user.some(x => x !== undefined && x !== null && String(x).trim() !== '') : (q.ans_user !== undefined && q.ans_user !== null && String(q.ans_user).trim() !== '')));
+
+        let item = {
+            id: q.id,
+            q: q.q,
+            type: q.type,
+            opts: q.opts,
+            a: q.a,
+            answer: q.answer,
+            image: q.image,
+            multimedia: q.multimedia,
+            hint: q.hint,
+            level: q.level,
+            done: isDone,
+            ans_user: q.ans_user
+        };
+
+        if (ev) {
+            item.is_correct = Boolean(ev.isCorrect);
+            if (ev.isDone) doneQ++;
+            if (ev.isCorrect) correctQ++;
+        } else if (isDone) {
+            doneQ++;
+        }
+
+        qs.push(item);
+        questionsState.push({
             id: q.id,
             ans_user: q.ans_user,
-            done: q.done,
-            is_correct: q.is_correct
-        }))
+            done: isDone,
+            is_correct: ev ? Boolean(ev.isCorrect) : q.is_correct
+        });
+    });
+
+    let remainingCount = Math.max(0, totalQ - doneQ);
+    let nowMs = Date.now();
+
+    // Dữ liệu đẩy lên Supabase (giữ đủ key gốc + thống kê live_score, không nhân đôi dữ liệu)
+    let draftPayload = {
+        examCode: examCode,
+        studentId: studentId,
+        deadline: window.exam_deadline_time || (nowMs + (window.time_left || 600) * 1000),
+        timeLeft: window.time_left || 0,
+        time_left: window.time_left || 0,
+        offenseCount: window.offense_count || 0,
+        awayTimeTotal: window.away_time_total || 0,
+        updatedAt: nowMs,
+        updated_at: new Date(nowMs).toISOString(),
+        total_questions: totalQ,
+        answered_count: doneQ,
+        unanswered_count: remainingCount,
+        questions: qs
     };
-    localStorage.setItem('exam_draft_' + window.proctoring_state.exam_code, JSON.stringify(draftData));
+
+    if (hasEval) {
+        let earnedScore = totalQ > 0 ? parseFloat(((correctQ / totalQ) * 10).toFixed(2)) : 0;
+        let remainingPotential = totalQ > 0 ? parseFloat(((remainingCount / totalQ) * 10).toFixed(2)) : 0;
+        draftPayload.correct_count = correctQ;
+        draftPayload.live_score = earnedScore;
+        draftPayload.potential_add_score = remainingPotential;
+        draftPayload.max_possible_score = parseFloat((earnedScore + remainingPotential).toFixed(2));
+    }
+
+    const bypassCtxKey = `${String(examCode).trim().toLowerCase()}__${studentId.toLowerCase()}`;
+    if (window._studentSensorBypassKey === bypassCtxKey || (window._studentSensorBypassed === true && !window._studentSensorBypassKey)) {
+        draftPayload.bypass_sensor = true;
+    }
+
+    // Tầng 1: Lưu tức thì vào LocalStorage (giữ nguyên saved_at & questions_state cho restore_exam_draft)
+    try {
+        const localPayload = {
+            ...draftPayload,
+            saved_at: nowMs,
+            questions_state: questionsState
+        };
+        const serialized = JSON.stringify(localPayload);
+        localStorage.setItem(draftKey, serialized);
+        localStorage.setItem('exam_draft_' + examCode, serialized);
+    } catch (e) {}
+
+    // Tầng 2: Đồng bộ đám mây (chỉ 1 lệnh UPDATE duy nhất mỗi 25s, bỏ qua nếu đáp án không đổi)
+    const CLOUD_MIN_INTERVAL = 25000;
+    const FORCE_DEDUP_INTERVAL = 1500;
+    const ctxKey = `${examCode}__${studentId}`;
+    const stateSig = JSON.stringify({
+        e: examCode,
+        s: studentId,
+        o: draftPayload.offenseCount,
+        w: draftPayload.awayTimeTotal,
+        q: qs.map(item => [
+            item.id,
+            item.done ? 1 : 0,
+            typeof item.is_correct === 'boolean' ? (item.is_correct ? 1 : 0) : -1,
+            item.ans_user ?? null
+        ])
+    });
+    const isNewContext = window._lastCloudDraftKey !== ctxKey;
+
+    if (!isNewContext && window._lastCloudDraftSig === stateSig) {
+        if (window._cloudDraftTimer) {
+            clearTimeout(window._cloudDraftTimer);
+            window._cloudDraftTimer = null;
+            window._cloudDraftTimerAt = 0;
+        }
+        window._pendingCloudDraft = null;
+        return;
+    }
+
+    const pushDraftToCloud = async (targetExam, targetStudent, payload, sig, targetCtx) => {
+        if (window._is_exam_submitting_or_done || window.is_force_submitting || document.getElementById('glass_result_overlay')) return;
+        if (window.is_study_mode !== false || !window.is_exam_started) return;
+        if (!window.proctoring_state || window.proctoring_state.exam_code !== targetExam) return;
+        if (window._lastCloudDraftKey === targetCtx && window._lastCloudDraftSig === sig) return;
+
+        if (window._lastCloudDraftKey !== targetCtx) {
+            window._lastCloudDraftKey = targetCtx;
+            window._lastCloudDraftSig = null;
+        }
+        window._lastCloudDraftSave = Date.now();
+
+        try {
+            const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+            if (!clientDb) return;
+            const { error } = await clientDb.from('exam_results')
+                .update({ draft_data: payload })
+                .eq('exam_code', targetExam)
+                .ilike('student_id', targetStudent)
+                .or('is_submitted.is.null,is_submitted.eq.false');
+            if (error) {
+                console.warn("[Cloud Draft] Bỏ qua đồng bộ đám mây:", error.message);
+                return;
+            }
+            window._lastCloudDraftSig = sig;
+        } catch (err) {
+            console.warn("[Cloud Draft] Bỏ qua đồng bộ đám mây:", err.message);
+        }
+    };
+
+    const elapsed = (!isNewContext && window._lastCloudDraftSave) ? (nowMs - window._lastCloudDraftSave) : Infinity;
+    const minWait = forceCloud ? FORCE_DEDUP_INTERVAL : CLOUD_MIN_INTERVAL;
+
+    window._pendingCloudDraft = { examCode, studentId, payload: draftPayload, sig: stateSig, ctxKey };
+
+    if (elapsed >= minWait) {
+        if (window._cloudDraftTimer) {
+            clearTimeout(window._cloudDraftTimer);
+            window._cloudDraftTimer = null;
+            window._cloudDraftTimerAt = 0;
+        }
+        const pending = window._pendingCloudDraft;
+        window._pendingCloudDraft = null;
+        await pushDraftToCloud(pending.examCode, pending.studentId, pending.payload, pending.sig, pending.ctxKey);
+        return;
+    }
+
+    const waitMs = Math.max(300, minWait - elapsed);
+    const targetAt = nowMs + waitMs;
+    if (!window._cloudDraftTimer || (forceCloud && (!window._cloudDraftTimerAt || targetAt < window._cloudDraftTimerAt))) {
+        if (window._cloudDraftTimer) clearTimeout(window._cloudDraftTimer);
+        window._cloudDraftTimerAt = targetAt;
+        window._cloudDraftTimer = setTimeout(() => {
+            window._cloudDraftTimer = null;
+            window._cloudDraftTimerAt = 0;
+            const pending = window._pendingCloudDraft;
+            window._pendingCloudDraft = null;
+            if (pending) {
+                pushDraftToCloud(pending.examCode, pending.studentId, pending.payload, pending.sig, pending.ctxKey);
+            }
+        }, waitMs);
+    }
 };
+window.auto_save_exam_draft._hasLiveStatsPatch = true;
 
 window.restore_exam_draft = function(examCode) {
     let savedDraft = localStorage.getItem('exam_draft_' + examCode);
@@ -65,7 +249,11 @@ window.restore_exam_draft = function(examCode) {
 
     try {
         let draftData = JSON.parse(savedDraft);
-        draftData.questions_state.forEach(draftQ => {
+        let draftList = Array.isArray(draftData.questions_state)
+            ? draftData.questions_state
+            : (Array.isArray(draftData.questions) ? draftData.questions : []);
+
+        draftList.forEach(draftQ => {
             let realQ = window.questions.find(q => q.id === draftQ.id);
             if (realQ) {
                 realQ.ans_user = draftQ.ans_user;
@@ -76,11 +264,14 @@ window.restore_exam_draft = function(examCode) {
 
         // 🌟 TÍNH TOÁN LẠI SỐ GIÂY ĐÃ TRÔI QUA KHI SINH VIÊN Ở NGOÀI MENU
         let now = new Date().getTime();
-        let savedTime = draftData.saved_at || now; 
+        let savedTime = draftData.saved_at || draftData.updatedAt || now;
         let elapsedSeconds = Math.floor((now - savedTime) / 1000);
-        
+        let baseTimeLeft = (draftData.time_left !== undefined) ? draftData.time_left : draftData.timeLeft;
+
         // Trừ đúng số giây đã trốn ra ngoài + 5 giây hình phạt
-        window.time_left = draftData.time_left - elapsedSeconds - 5; 
+        if (baseTimeLeft !== undefined && !isNaN(Number(baseTimeLeft))) {
+            window.time_left = Number(baseTimeLeft) - elapsedSeconds - 5;
+        }
         window.is_resumed_exam = true; // 🌟 Gắn cờ báo hiệu đây là bài thi khôi phục
         
         return true;
@@ -166,8 +357,23 @@ window.re_apply_visual_answers = function() {
 };
 
 window.clear_exam_draft = function() {
-    if (window.proctoring_state.exam_code) {
-        localStorage.removeItem('exam_draft_' + window.proctoring_state.exam_code);
+    if (window._cloudDraftTimer) {
+        clearTimeout(window._cloudDraftTimer);
+        window._cloudDraftTimer = null;
+        window._cloudDraftTimerAt = 0;
     }
-    window.proctoring_state.is_active = false;
+    window._pendingCloudDraft = null;
+    window._lastCloudDraftSig = null;
+    window._lastCloudDraftKey = null;
+    window._lastCloudDraftSave = 0;
+
+    if (window.proctoring_state && window.proctoring_state.exam_code) {
+        let examCode = window.proctoring_state.exam_code;
+        let studentId = String(window.current_student_id || 'guest').trim() || 'guest';
+        localStorage.removeItem('exam_draft_' + examCode);
+        localStorage.removeItem(`exam_draft_${studentId}_${examCode}`);
+    }
+    if (window.proctoring_state) {
+        window.proctoring_state.is_active = false;
+    }
 };
