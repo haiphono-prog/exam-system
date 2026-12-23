@@ -15513,10 +15513,20 @@ window.evaluate_single_exam_question = function(qItem, masterQ = null) {
     let correctTextMaster = masterQ ? resolveCorrectText(masterRawAns, masterOpts) : "";
 
     if (cType === 'fill' || cType === 'short' || cType === 'điền khuyết') {
-        let targetAns = rawAns || masterRawAns;
-        let cParts = targetAns.split('|').map(x => cleanTxt(x));
+        // '|||' tách từng ô trống [...], '|' tách các đáp án đồng nghĩa trong cùng 1 ô
+        // Câu 1 ô cũ không có '|||' vẫn chạy bình thường 100%
+        let targetAns = String(rawAns || masterRawAns || "").trim();
+        if (!targetAns) return { isDone: true, isCorrect: false };
+
+        let cParts = targetAns.split('|||').map(p => p.trim()).filter(Boolean);
         let uArr = Array.isArray(uAns) ? uAns : [uAns];
-        let ok = cParts.length > 0 && cParts.every((val, idx) => cleanTxt(uArr[idx]) === val && val !== "");
+
+        let ok = cParts.length > 0 && cParts.every((part, idx) => {
+            let userVal = cleanTxt(uArr[idx]);
+            if (!userVal) return false;
+            let accepted = part.split('|').map(x => cleanTxt(x)).filter(Boolean);
+            return accepted.length > 0 && accepted.includes(userVal);
+        });
         return { isDone: true, isCorrect: ok };
     }
 
