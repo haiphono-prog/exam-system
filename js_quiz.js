@@ -823,18 +823,26 @@ window.set_fill_v2 = function(input, qIdx, fIdx) {
 
 window.check_fill_correct = function(q) {
     if (!q.ans_user || !Array.isArray(q.ans_user)) return false;
-    
-    // 🌟 ĐÃ FIX: Tương tự cho hàm kiểm tra điền khuyết
+
     const make_clean = (str) => {
         if (!str) return "";
         let s = String(str).replace(/\{\{(.*?)::.*?::.*?\}\}/g, '$1');
         return s.toLowerCase().normalize('NFC').replace(/\\/g, '').replace(/\s+/g, '').replace(/["“”]/g, '');
     };
 
-    let correct_parts = (q.a || q.answer || '').split('|').map(item => make_clean(item));
-    return correct_parts.every((val, index) => {
-        let user_val = make_clean(q.ans_user[index]); 
-        return user_val === val;
+    let raw_ans = String(q.a || q.answer || '').trim();
+    if (!raw_ans) return false;
+
+    // '|||' tách từng ô trống [...], '|' tách các đáp án tương đương trong cùng 1 ô
+    // Câu 1 ô cũ không có '|||' vẫn chạy bình thường 100%
+    let correct_parts = raw_ans.split('|||').map(p => p.trim()).filter(Boolean);
+    if (correct_parts.length === 0) return false;
+
+    return correct_parts.every((part, index) => {
+        let user_val = make_clean(q.ans_user[index]);
+        if (!user_val) return false;
+        let accepted = part.split('|').map(item => make_clean(item)).filter(Boolean);
+        return accepted.includes(user_val);
     });
 };
 // =========================================================================
@@ -1149,16 +1157,23 @@ function reveal_all_answers() {
 
         if (currentType === 'fill' || currentType === 'short' || currentType === 'điền khuyết') {
             let inputs = qCard.querySelectorAll('input[type="text"]');
-            let correct_parts = (q.a || "").toString().split('|').map(item => item.trim());
+            const make_clean = (str) => {
+                if (!str) return "";
+                let s = String(str).replace(/\{\{(.*?)::.*?::.*?\}\}/g, '$1');
+                return s.toLowerCase().normalize('NFC').replace(/\\/g, '').replace(/\s+/g, '').replace(/["“”]/g, '');
+            };
+            let correct_parts = String(q.a || q.answer || "").split('|||').map(p => p.trim()).filter(Boolean);
 
             inputs.forEach((input, idx) => {
-                let user_val = (q.ans_user && q.ans_user[idx]) ? q.ans_user[idx].toString().trim().toLowerCase() : "";
-                let correct_val = (correct_parts[idx] || "").toLowerCase();
+                let raw_part = correct_parts[idx] || "";
+                let accepted_raw = raw_part.split('|').map(item => item.trim()).filter(Boolean);
+                let accepted_clean = accepted_raw.map(item => make_clean(item)).filter(Boolean);
+                let user_val = (q.ans_user && q.ans_user[idx]) ? make_clean(q.ans_user[idx]) : "";
 
-                input.disabled = true; 
+                input.disabled = true;
                 input.style.backgroundColor = 'rgba(0,0,0,0.2)';
 
-                if (user_val === correct_val && user_val !== "") {
+                if (user_val !== "" && accepted_clean.includes(user_val)) {
                     input.style.borderColor = '#4ade80';
                     input.style.color = '#4ade80';
                     input.style.boxShadow = '0 0 10px rgba(74, 222, 128, 0.4)';
@@ -1166,7 +1181,8 @@ function reveal_all_answers() {
                     input.style.borderColor = '#f87171';
                     input.style.color = '#f87171';
                     input.style.boxShadow = '0 0 10px rgba(248, 113, 113, 0.4)';
-                    let badgeHtml = `<span class="badge ms-1 animate__animated animate__fadeIn" style="background: rgba(74,222,128,0.2); color: #4ade80; font-size: 0.8rem; border: 1px solid #4ade80; padding: 4px 8px;">${correct_parts[idx]}</span>`;
+                    let display_ans = accepted_raw.join(' / ').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                    let badgeHtml = `<span class="badge ms-1 animate__animated animate__fadeIn" style="background: rgba(74,222,128,0.2); color: #4ade80; font-size: 0.8rem; border: 1px solid #4ade80; padding: 4px 8px;">${display_ans}</span>`;
                     input.insertAdjacentHTML('afterend', badgeHtml);
                 }
             });

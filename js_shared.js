@@ -10699,25 +10699,43 @@ window.delete_student_score = function(examCode, studentId, studentName) {
         </div>
     `;
 
-    // 2. Hàm thực thi lệnh xóa ngầm (chỉ chạy khi Giám thị bấm "Đồng ý")
+    // 2. Hàm thực thi lệnh reset qua RPC quản trị (giữ nguyên trigger chặn xóa trực tiếp)
     const executeDelete = async () => {
         try {
             const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-            
-            // Gọi lệnh xóa dữ liệu khỏi bảng exam_results trên Supabase
-            const { error } = await clientDb
-                .from('exam_results')
-                .delete()
-                .eq('exam_code', examCode)
-                .eq('student_id', String(studentId).toLowerCase());
-                
+            const actorId = String(window.current_student_id || '').trim();
+            if (!actorId) {
+                throw new Error('Không xác định được mã tài khoản Giám thị đang đăng nhập.');
+            }
+
+            const { data: res, error } = await clientDb.rpc('admin_reset_student_exam', {
+                p_exam_code: String(examCode || '').trim(),
+                p_student_id: String(studentId || '').trim(),
+                p_actor_id: actorId
+            });
+
             if (error) throw error;
-            
-            // Thông báo thành công mượt mà
+            if (!res || res.success === false) {
+                throw new Error((res && res.message) || 'Máy chủ từ chối thao tác reset.');
+            }
+
+            // Dọn cờ tạm trên bảng Giám sát để mất ngay huy hiệu Miễn CB / Chụp MH cũ
+            const lowId = String(studentId || '').trim().toLowerCase();
+            if (window.sensor_bypass_map && lowId in window.sensor_bypass_map) {
+                delete window.sensor_bypass_map[lowId];
+            }
+            if (window._ts_screenshot_map && lowId in window._ts_screenshot_map) {
+                delete window._ts_screenshot_map[lowId];
+            }
+
+            const doneMsg = res.deleted > 0
+                ? `✅ Đã reset thành công: ${studentId.toUpperCase()} (${res.deleted} bản ghi)`
+                : `ℹ️ Không có dữ liệu cần reset cho: ${studentId.toUpperCase()}`;
+
             if (typeof window.show_toast === 'function') {
-                window.show_toast(`✅ Đã reset thành công: ${studentId.toUpperCase()}`, false);
+                window.show_toast(doneMsg, false);
             } else {
-                alert(`✅ Đã reset thành công sinh viên ${studentId.toUpperCase()}`);
+                alert(doneMsg);
             }
 
             // Quét lại dữ liệu Bảng giám sát ngay lập tức (Chế độ im lặng)
