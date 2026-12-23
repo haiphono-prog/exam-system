@@ -3636,6 +3636,12 @@ window.delete_entire_lesson = async function() {
             );
         }
         window.questions = [];
+        if (typeof window.clear_questions_cache === 'function') {
+            await window.clear_questions_cache(subKey);
+        }
+        if (window._qTypeCountsMemCache) {
+            delete window._qTypeCountsMemCache[subKey];
+        }
 
         if (typeof window.show_toast === 'function') {
             window.show_toast(`✅ Đã xóa thành công Bài ${lessonId} và toàn bộ ${totalQ} câu hỏi!`);
@@ -3828,48 +3834,87 @@ window.render_subject_management = function() {
     html += `</div>`;
     container.innerHTML = html;
     
-    // ĐẾM SỐ CÂU HỎI TỪ SUPABASE
+    // ĐẾM SỐ CÂU HỎI TỐI ƯU EGRESS (RAM -> IndexedDB -> RPC ~100 byte)
+    window._qTypeCountsMemCache = window._qTypeCountsMemCache || {};
+    const COUNT_TTL_MS = 10 * 60 * 1000; // Nhớ số lượng trên RAM 10 phút
+
     setTimeout(() => {
         Object.keys(subjectConfig).forEach(async (key) => {
             let badge = document.getElementById('admin_stats_badge_' + key);
             let details = document.getElementById('admin_stats_details_' + key);
             if (!badge) return;
 
-            const renderDetails = (dataArr) => {
+            const renderFromCounts = (countMap) => {
                 let single = 0, tf = 0, fill = 0, media = 0;
-                dataArr.forEach(q => {
-                    let t = String(q.type || 'single').toLowerCase().trim();
-                    if (t === 'quiz' || t === 'mcq' || t === '') single++;
-                    else if (t === 'tf' || t === 'true_false' || t === 'đúng sai') tf++;
-                    else if (t === 'fill' || t === 'short' || t === 'điền khuyết') fill++;
-                    else if (['hotspot', 'clip', 'clip_listen', 'arrange', 'sắp xếp'].includes(t)) media++;
-                    else single++;
+                Object.keys(countMap || {}).forEach(rawType => {
+                    let cnt = Number(countMap[rawType]) || 0;
+                    if (cnt <= 0) return;
+                    let t = String(rawType || 'single').toLowerCase().trim();
+                    if (t === 'quiz' || t === 'mcq' || t === '' || t === 'unknown') single += cnt;
+                    else if (t === 'tf' || t === 'true_false' || t === 'đúng sai') tf += cnt;
+                    else if (t === 'fill' || t === 'short' || t === 'điền khuyết') fill += cnt;
+                    else if (['hotspot', 'clip', 'clip_listen', 'arrange', 'sắp xếp'].includes(t)) media += cnt;
+                    else single += cnt;
                 });
-                
+
                 let h = '';
-                if(single > 0) h += `<span class="badge bg-info text-dark shadow-sm" style="font-size:0.65rem;">MCQ: ${single}</span>`;
-                if(tf > 0) h += `<span class="badge bg-success shadow-sm" style="font-size:0.65rem;">Đ/S: ${tf}</span>`;
-                if(fill > 0) h += `<span class="badge bg-warning text-dark shadow-sm" style="font-size:0.65rem;">Đ/K: ${fill}</span>`;
-                if(media > 0) h += `<span class="badge shadow-sm" style="background:#c084fc; color:#fff; font-size:0.65rem;">Media: ${media}</span>`;
-                
-                if(details) details.innerHTML = h;
-                return dataArr.length;
+                if (single > 0) h += `<span class="badge bg-info text-dark shadow-sm" style="font-size:0.65rem;">MCQ: ${single}</span>`;
+                if (tf > 0) h += `<span class="badge bg-success shadow-sm" style="font-size:0.65rem;">Đ/S: ${tf}</span>`;
+                if (fill > 0) h += `<span class="badge bg-warning text-dark shadow-sm" style="font-size:0.65rem;">Đ/K: ${fill}</span>`;
+                if (media > 0) h += `<span class="badge shadow-sm" style="background:#c084fc; color:#fff; font-size:0.65rem;">Media: ${media}</span>`;
+
+                if (details) details.innerHTML = h;
+                return single + tf + fill + media;
             };
-            
-            if (window.full_data && window.full_data[key]) {
-                let total = renderDetails(window.full_data[key]);
-                badge.innerHTML = `<i class="bi bi-database text-warning"></i> ${total} câu`;
-            } else {
+
+            const buildMapFromRows = (rows) => {
+                const map = {};
+                (rows || []).forEach(q => {
+                    const t = String((q && q.type) || 'unknown');
+                    map[t] = (map[t] || 0) + 1;
+                });
+                return map;
+            };
+
+            // 1. Có sẵn dữ liệu full trong RAM -> 0 byte
+            if (window.full_data && Array.isArray(window.full_data[key])) {
+                const map = buildMapFromRows(window.full_data[key]);
+                window._qTypeCountsMemCache[key] = { map, saved_at: Date.now() };
+                badge.innerHTML = `<i class="bi bi-database text-warning"></i> ${renderFromCounts(map)} câu`;
+                return;
+            }
+
+            // 2. Có sẵn bảng đếm trong RAM (10 phút) -> 0 byte
+            const memCount = window._qTypeCountsMemCache[key];
+            if (memCount && Date.now() - memCount.saved_at < COUNT_TTL_MS) {
+                badge.innerHTML = `<i class="bi bi-database text-warning"></i> ${renderFromCounts(memCount.map)} câu`;
+                return;
+            }
+
+            // 3. Ưu tiên đọc IndexedDB cache hoặc gọi RPC get_question_type_counts (~100 byte)
+            try {
+                let countMap = null;
+                if (typeof window.fetch_question_type_counts === 'function') {
+                    countMap = await window.fetch_question_type_counts(key);
+                } else {
+                    throw new Error('Chưa có fetch_question_type_counts');
+                }
+                window._qTypeCountsMemCache[key] = { map: countMap || {}, saved_at: Date.now() };
+                badge.innerHTML = `<i class="bi bi-database text-warning"></i> ${renderFromCounts(countMap)} câu`;
+            } catch (rpcErr) {
+                // Dự phòng 1 lần nếu chưa tạo hàm SQL get_question_type_counts (vẫn lưu RAM để tránh lặp)
+                console.warn('[Egress] Nên chạy SQL tạo RPC get_question_type_counts để giảm tối đa tải đếm:', rpcErr.message || rpcErr);
                 try {
                     const clientDb = typeof db !== 'undefined' ? db : window._supabase;
                     const { data, error } = await clientDb.from('questions').select('type').eq('subject_key', key);
                     if (!error && data) {
-                        let total = renderDetails(data);
-                        badge.innerHTML = `<i class="bi bi-database text-warning"></i> ${total} câu`;
+                        const map = buildMapFromRows(data);
+                        window._qTypeCountsMemCache[key] = { map, saved_at: Date.now() };
+                        badge.innerHTML = `<i class="bi bi-database text-warning"></i> ${renderFromCounts(map)} câu`;
                     } else {
                         badge.innerHTML = `<i class="bi bi-database text-warning"></i> 0 câu`;
                     }
-                } catch(e) {
+                } catch (e) {
                     badge.innerHTML = `<i class="bi bi-database text-warning"></i> Lỗi`;
                 }
             }
@@ -9062,7 +9107,7 @@ window.start_online_exam = async function(ex) {
     try {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
         const { data: checkData, error: checkErr } = await clientDb.from('exam_results')
-            .select('*')
+            .select('is_submitted, score, is_absent, is_locked, draft_data')
             .eq('exam_code', ex.examCode)
             .ilike('student_id', String(window.current_student_id || '').trim())
             .maybeSingle();
@@ -9889,14 +9934,14 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
                     });
                     const { data, error: errUsers } = await clientDb
                         .from('users')
-                        .select('student_id, full_name, role, class_code, inventory')
+                        .select('student_id, full_name, role, class_code, inventory, study_status, study_note')
                         .or(orConds.join(','));
                     if (errUsers) throw errUsers;
                     allUsers = data || [];
                 } else {
                     const { data, error: errUsers } = await clientDb
                         .from('users')
-                        .select('student_id, full_name, role, class_code, inventory');
+                        .select('student_id, full_name, role, class_code, inventory, study_status, study_note');
                     if (errUsers) throw errUsers;
                     allUsers = data || [];
                 }
@@ -9906,16 +9951,19 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
             let filteredClassUsers = [];
             let sttCounter = 1;
             allUsers.forEach(u => {
-                let rawStuId = String(u.student_id || '');
-                let uCls = String(u.class_code || u.role || '').toLowerCase();
+                let rawStuId = String(u.student_id || '').trim();
+                let uCls = String(u.class_code || '').trim().toLowerCase();
+                let uRole = String(u.role || '').trim().toLowerCase();
                 let uId = rawStuId.toLowerCase();
-                if (uId && (isAllAllowed || allowedArr.includes(uCls) || allowedArr.includes(uId))) {
+                if (uId && (isAllAllowed || allowedArr.includes(uCls) || allowedArr.includes(uRole) || allowedArr.includes(uId))) {
                     filteredClassUsers.push({
                         rawId: rawStuId,
                         id: uId,
                         name: u.full_name || 'Chưa cập nhật',
                         cls: u.class_code || u.role || '',
                         inv: u.inventory || 0,
+                        study_status: u.study_status || 'active',
+                        study_note: u.study_note || '',
                         stt: sttCounter++
                     });
                 }
@@ -9948,9 +9996,15 @@ window.fetch_troubleshoot_data = async function(examCode, isSilent = false) {
 
         if (results) {
             results.forEach(r => {
-                let sId = String(r.student_id || '').toLowerCase();
+                let sId = String(r.student_id || '').trim().toLowerCase();
                 if (!sId) return;
-                if (r.is_absent || r.is_locked) {
+                let isScoreAbsent = r.score !== null && r.score !== undefined && r.score !== '' && Number(r.score) === -1;
+
+                if (isScoreAbsent) {
+                    // Đánh vắng (score = -1) đưa thẳng về tab Vắng, không bị gom nhầm sang Đình chỉ
+                    window.current_troubleshoot_submitted[sId] = -1;
+                    delete window._ts_submit_seq_map[sId];
+                } else if (r.is_absent || r.is_locked) {
                     window.current_troubleshoot_punished.push({ id: sId, type: r.is_absent ? 'ban' : 'lock' });
                 } else {
                     window.current_troubleshoot_started.push(sId);
@@ -10000,11 +10054,30 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
 
     window._ts_screenshot_map = window._ts_screenshot_map || {};
 
-    let q = searchQuery.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    let q = String(searchQuery || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
     let filterType = window.current_troubleshoot_filter || 'all';
 
-    // 🌟 1. BỘ ĐẾM TRẠNG THÁI (Nhận diện cả trạng thái CHỤP MÀN HÌNH thuộc nhóm Đang thi)
-    let counts = { all: window.current_troubleshoot_users.length, not_started: 0, online: 0, away: 0, offline: 0, absent: 0, submitted: 0, punished: 0 };
+    const escRc = typeof window._rcEsc === 'function'
+        ? window._rcEsc
+        : (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+    const normStudySt = (raw) => {
+        if (typeof window._rcNormStatus === 'function') return window._rcNormStatus(raw);
+        const v = String(raw || '').trim().toLowerCase();
+        return ['dropped', 'reserved', 'credit_transfer'].includes(v) ? v : 'active';
+    };
+
+    const fallbackStudyMeta = {
+        dropped: { label: 'Nghỉ học', short: 'Nghỉ học', btnStyle: 'background:#334155;color:#fecaca;border:1px solid rgba(248,113,113,0.55);', rowBg: 'rgba(100,116,139,0.12)', rowBorder: 'rgba(148,163,184,0.45)', opacity: '0.70', icon: 'bi-person-slash' },
+        reserved: { label: 'Bảo lưu', short: 'Bảo lưu', btnStyle: 'background:rgba(14,165,233,0.18);color:#7dd3fc;border:1px solid rgba(56,189,248,0.6);', rowBg: 'rgba(14,165,233,0.08)', rowBorder: 'rgba(56,189,248,0.45)', opacity: '0.80', icon: 'bi-pause-circle-fill' },
+        credit_transfer: { label: 'Chuyển điểm', short: 'Chuyển điểm', btnStyle: 'background:rgba(168,85,247,0.20);color:#e9d5ff;border:1px solid rgba(192,132,252,0.6);', rowBg: 'rgba(168,85,247,0.09)', rowBorder: 'rgba(192,132,252,0.45)', opacity: '0.80', icon: 'bi-arrow-left-right' }
+    };
+    const getStudyMeta = (st) => (window._STUDY_STATUS_META && window._STUDY_STATUS_META[st]) || fallbackStudyMeta[st] || fallbackStudyMeta.dropped;
+
+    // 🌟 1. BỘ ĐẾM TRẠNG THÁI
+    // - 'all': giữ 100% danh sách lớp (kể cả Vắng, Nghỉ học, Bảo lưu, Chuyển điểm)
+    // - Các tab ca thi: chỉ tính trên sinh viên dự thi thực tế
+    let counts = { all: window.current_troubleshoot_users.length, not_started: 0, online: 0, away: 0, offline: 0, absent: 0, special_study: 0, submitted: 0, punished: 0 };
 
     window.current_troubleshoot_users.forEach(u => {
         let isPunished = window.current_troubleshoot_punished.find(p => p.id === u.id);
@@ -10013,6 +10086,8 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
         let isMarkedAbsent = isSub && Number(score) === -1;
         let isActuallySub = isSub && Number(score) !== -1;
         let isStarted = window.current_troubleshoot_started.includes(u.id);
+        let studyStatus = normStudySt(u.study_status);
+        let isSpecialStudy = studyStatus !== 'active';
         let sync = window.current_troubleshoot_sync[u.id] || { client_status: 'OFFLINE', screenshots: 0 };
 
         let dbSsCount = Number(sync.screenshots) || 0;
@@ -10030,10 +10105,15 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
             delete window._ts_screenshot_map[u.id]; // Tự xóa vết nếu Admin đã Reset bài
         }
 
-        if (isPunished) counts.punished++;
-        else if (isMarkedAbsent) counts.absent++;
-        else if (isActuallySub) counts.submitted++;
-        else if (isStarted) {
+        if (isActuallySub) {
+            counts.submitted++;
+        } else if (isSpecialStudy) {
+            counts.special_study++;
+        } else if (isPunished) {
+            counts.punished++;
+        } else if (isMarkedAbsent) {
+            counts.absent++;
+        } else if (isStarted) {
             if (sync.client_status === 'ONLINE' || isSsStatus) counts.online++;
             else if (sync.client_status === 'AWAY') counts.away++;
             else counts.offline++;
@@ -10043,7 +10123,7 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
     });
 
     // 🌟 2. CẬP NHẬT SỐ LƯỢNG TRÊN CÁC NÚT TAB
-    ['all', 'not_started', 'online', 'away', 'offline', 'absent', 'submitted', 'punished'].forEach(f => {
+    ['all', 'not_started', 'online', 'away', 'offline', 'absent', 'special_study', 'submitted', 'punished'].forEach(f => {
         let btn = document.getElementById('ts_filter_' + f);
         if (btn) {
             let label = btn.innerText.split('(')[0].trim();
@@ -10054,28 +10134,38 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
     // 🌟 3. LỌC DANH SÁCH SINH VIÊN THEO TAB ĐƯỢC CHỌN
     let filteredUsers = [];
     window.current_troubleshoot_users.forEach(u => {
-        let matchStr = (u.rawId + " " + u.name + " " + u.cls).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
         let isPunished = window.current_troubleshoot_punished.find(p => p.id === u.id);
         let score = window.current_troubleshoot_submitted[u.id];
         let isSub = score !== undefined;
         let isMarkedAbsent = isSub && Number(score) === -1;
         let isActuallySub = isSub && Number(score) !== -1;
         let isStarted = window.current_troubleshoot_started.includes(u.id);
+        let studyStatus = normStudySt(u.study_status);
+        let isSpecialStudy = studyStatus !== 'active';
+        let studyMeta = isSpecialStudy ? getStudyMeta(studyStatus) : null;
         let sync = window.current_troubleshoot_sync[u.id] || { client_status: 'OFFLINE', offenses: 0, away: 0, progress: 0 };
         let isSsStatus = String(sync.client_status || '').includes('CHỤP MÀN HÌNH');
 
+        let matchStr = (u.rawId + " " + u.name + " " + u.cls + " " + (studyMeta ? studyMeta.label : '') + " " + (u.study_note || ''))
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/đ/g, 'd');
+
         let passFilter = true;
-        if (filterType === 'punished' && !isPunished) passFilter = false;
+        // Tab 'all' luôn giữ 100% danh sách lớp
         if (filterType === 'submitted' && !isActuallySub) passFilter = false;
-        if (filterType === 'absent' && !isMarkedAbsent) passFilter = false;
-        if (filterType === 'not_started' && (isPunished || isSub || isStarted)) passFilter = false;
-        
-        if (filterType === 'online' && (isPunished || isSub || !isStarted || (sync.client_status !== 'ONLINE' && !isSsStatus))) passFilter = false;
-        if (filterType === 'away' && (isPunished || isSub || !isStarted || sync.client_status !== 'AWAY')) passFilter = false;
-        if (filterType === 'offline' && (isPunished || isSub || !isStarted || sync.client_status !== 'OFFLINE')) passFilter = false;
+        if (filterType === 'special_study' && (isActuallySub || !isSpecialStudy)) passFilter = false;
+        if (filterType === 'punished' && (isActuallySub || isSpecialStudy || !isPunished)) passFilter = false;
+        if (filterType === 'absent' && (isActuallySub || isSpecialStudy || isPunished || !isMarkedAbsent)) passFilter = false;
+        if (filterType === 'not_started' && (isSpecialStudy || isPunished || isSub || isStarted)) passFilter = false;
+
+        if (filterType === 'online' && (isSpecialStudy || isPunished || isSub || !isStarted || (sync.client_status !== 'ONLINE' && !isSsStatus))) passFilter = false;
+        if (filterType === 'away' && (isSpecialStudy || isPunished || isSub || !isStarted || sync.client_status !== 'AWAY')) passFilter = false;
+        if (filterType === 'offline' && (isSpecialStudy || isPunished || isSub || !isStarted || sync.client_status === 'ONLINE' || isSsStatus || sync.client_status === 'AWAY')) passFilter = false;
 
         if (passFilter && (q === "" || matchStr.includes(q))) {
-            filteredUsers.push({ ...u, isPunished, isSub, score, isStarted, sync, isMarkedAbsent, isActuallySub, isSsStatus });
+            filteredUsers.push({ ...u, isPunished, isSub, score, isStarted, sync, isMarkedAbsent, isActuallySub, isSsStatus, studyStatus, isSpecialStudy });
         }
     });
 
@@ -10105,10 +10195,15 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
         let customStyle = 'background: #212529; transition: 0.2s;';
         
         let safeName = u.name.replace(/'/g, "\\'");
+        let safeNameAttr = String(u.name || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
+        let safeRawId = String(u.rawId || u.id || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
         let safeExamCode = window.current_troubleshoot_exam || '';
+        let safeExamCodeAttr = String(safeExamCode).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
+        let studyMeta = u.isSpecialStudy ? getStudyMeta(u.studyStatus) : null;
+        let studyNoteSafe = u.study_note ? escRc(String(u.study_note).trim()) : '';
         let ssCount = Math.max(Number(u.sync.screenshots) || 0, (window._ts_screenshot_map && window._ts_screenshot_map[u.id]) || 0);
 
-        let hasStrangeBehavior = (u.sync.offenses > 0 || u.sync.client_status === 'AWAY' || ssCount > 0) && !u.isActuallySub && !u.isPunished && !u.isMarkedAbsent;
+        let hasStrangeBehavior = (u.sync.offenses > 0 || u.sync.client_status === 'AWAY' || ssCount > 0) && !u.isActuallySub && !u.isPunished && !u.isMarkedAbsent && !u.isSpecialStudy;
 
         if (hasStrangeBehavior) {
             let tabWarn = (u.sync.offenses > 0 || u.sync.client_status === 'AWAY')
@@ -10136,7 +10231,7 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
         let progressPct = u.isActuallySub ? 100 : (u.sync.progress || 0);
         let progressHtml = '';
         
-        if (u.isStarted && !u.isPunished && !u.isMarkedAbsent) {
+        if (u.isStarted && !u.isPunished && !u.isMarkedAbsent && (!u.isSpecialStudy || u.isActuallySub)) {
             let pColor = progressPct === 100 ? '#10b981' : (progressPct > 50 ? '#38bdf8' : '#f59e0b');
             progressHtml = `
             <div class="mt-2 d-flex align-items-center gap-2 w-100">
@@ -10149,14 +10244,22 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
 
         let actionHtml = '';
 
-        if (u.isPunished) {
+        if (!u.isActuallySub && u.isSpecialStudy && studyMeta) {
+            let extraFlag = u.isMarkedAbsent
+                ? `<span class="badge bg-danger ms-1" style="font-size: 0.62rem;">+ Vắng</span>`
+                : (u.isPunished ? `<span class="badge bg-danger ms-1" style="font-size: 0.62rem;">+ ${u.isPunished.type === 'ban' ? 'Đình chỉ' : 'Khóa máy'}</span>` : '');
+            statusBadge = `<span class="badge ms-1 px-2" style="${studyMeta.btnStyle} font-size: 0.72rem; border-radius: 999px;"><i class="bi ${studyMeta.icon} me-1"></i>${studyMeta.short} (cố định)</span>${extraFlag}${studyNoteSafe ? `<span class="text-white-50 ms-2" style="font-size: 0.7rem;">${studyNoteSafe}</span>` : ''}`;
+            borderClass = '';
+            customStyle = `background: ${studyMeta.rowBg}; border: 1px solid ${studyMeta.rowBorder}; opacity: ${studyMeta.opacity}; transition: 0.2s;`;
+            actionHtml = `<button type="button" class="btn btn-sm btn-outline-info py-0 px-2 fw-bold flex-shrink-0" style="font-size: 0.68rem; height: 22px; background: rgba(14, 165, 233, 0.14);" onclick="event.preventDefault(); event.stopPropagation(); window.ts_restore_study_status('${safeExamCodeAttr}', '${safeRawId}', '${safeNameAttr}', '${u.studyStatus}')" title="Khôi phục về Đang học nếu đánh nhầm"><i class="bi bi-arrow-counterclockwise"></i> Khôi phục</button>`;
+        } else if (u.isPunished) {
             let label = u.isPunished.type === 'ban' ? 'Đình chỉ' : 'Khóa máy';
             statusBadge = `<span class="badge bg-danger ms-1" style="font-size: 0.65rem;">${label}</span>`;
             borderClass = 'border-danger';
         } else if (u.isMarkedAbsent) {
             statusBadge = `<span class="badge bg-danger text-white ms-1 shadow-sm px-2" style="font-size: 0.75rem; border: 1px solid #b91c1c;">🚫 Bị Đánh Vắng</span>`;
             borderClass = 'border-danger';
-            actionHtml = `<button class="btn btn-sm btn-outline-warning py-0 px-2 fw-bold border-warning" style="font-size: 0.7rem; height: 22px;" onclick="event.preventDefault(); window.delete_student_score('${safeExamCode}', '${u.id}', '${safeName}')" title="Hủy vắng (Cho phép vào thi)"><i class="bi bi-unlock-fill"></i> Hủy Vắng</button>`;
+            actionHtml = `<button type="button" class="btn btn-sm btn-outline-warning py-0 px-2 fw-bold border-warning" style="font-size: 0.7rem; height: 22px;" onclick="event.preventDefault(); event.stopPropagation(); window.ts_cancel_absent('${safeExamCodeAttr}', '${safeRawId}', '${safeNameAttr}')" title="Hủy vắng (Phục hồi cho phép vào thi)"><i class="bi bi-unlock-fill"></i> Hủy Vắng</button>`;
         } else if (u.isActuallySub) {
             let rawStatus = String((u.sync && u.sync.client_status) || u.client_status || '');
             let isForcedSub = rawStatus.includes('Đã thu bài') || rawStatus.includes('THU BÀI');
@@ -10171,6 +10274,9 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
             } else {
                 statusBadge = `<span class="badge bg-success text-white ms-1 shadow-sm px-2" style="font-size: 0.75rem; border: 1px solid #15803d;">✅ Đã nộp: <b class="text-warning" style="font-size: 0.85rem;">${u.score}</b> đ${subTimeTag}</span>`;
                 borderClass = 'border-success';
+            }
+            if (u.isSpecialStudy && studyMeta) {
+                statusBadge += `<span class="badge ms-1 px-2" style="${studyMeta.btnStyle} font-size: 0.65rem; border-radius: 999px;"><i class="bi ${studyMeta.icon} me-1"></i>${studyMeta.short} (lần sau)</span>${studyNoteSafe ? `<span class="text-white-50 ms-2" style="font-size: 0.68rem;">${studyNoteSafe}</span>` : ''}<button type="button" class="btn btn-sm btn-outline-info py-0 px-1 ms-1" style="font-size: 0.62rem; line-height: 1.2;" onclick="event.preventDefault(); event.stopPropagation(); window.ts_restore_study_status('${safeExamCodeAttr}', '${safeRawId}', '${safeNameAttr}', '${u.studyStatus}')" title="Khôi phục Đang học nếu đánh nhầm"><i class="bi bi-arrow-counterclockwise"></i> Khôi phục</button>`;
             }
             actionHtml = `
                 <div class="d-flex gap-1">
@@ -10189,7 +10295,6 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
             } else {
                 statusBadge = `<span class="badge bg-secondary ms-1 border border-secondary" style="font-size: 0.65rem; opacity: 0.8;">Đứt mạng/Thoát</span>${bypassBadge}`;
             }
-            let safeRawId = String(u.rawId || u.id || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
             let bypassBtnClass = isBypassed ? 'btn-info text-dark fw-bold' : 'btn-outline-info text-info';
             actionHtml = `
                 <div class="d-flex gap-1">
@@ -10201,22 +10306,25 @@ window.render_troubleshoot_list = function(searchQuery, savedCheckedIds) {
             let bypassBadge = isBypassed ? `<span class="badge bg-info text-dark ms-1" style="font-size: 0.62rem;">🔓 Đã miễn cảm biến</span>` : '';
             statusBadge = `<span class="badge bg-dark border border-secondary text-white-50 ms-1" style="font-size: 0.65rem;">Chưa vào thi</span>${bypassBadge}`;
             
-            let safeRawId = String(u.rawId || u.id || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
             let bypassBtnClass = isBypassed ? 'btn-info text-dark fw-bold' : 'btn-outline-info text-info';
             actionHtml = `
                 <div class="d-flex gap-1">
                     <button class="btn btn-sm ${bypassBtnClass} py-0 px-2" style="font-size: 0.68rem; height: 22px;" onclick="event.preventDefault(); window.admin_toggle_sensor_bypass('${safeExamCode}', '${safeRawId}', '${safeName}')" title="Cho phép máy này vào thi không cần cảm biến"><i class="bi bi-phone-flip"></i> ${isBypassed ? 'Đã miễn CB' : 'Miễn CB'}</button>
-                    <button class="btn btn-sm btn-outline-danger py-0 px-2" style="font-size: 0.7rem; height: 22px; background: rgba(239, 68, 68, 0.1);" onclick="event.preventDefault(); window.mark_student_absent('${safeExamCode}', '${u.id}', '${safeName}')" title="Khóa tài khoản không cho thi"><i class="bi bi-person-x-fill"></i> Đánh Vắng</button>
+                    <button type="button" class="btn btn-sm btn-outline-danger py-0 px-2" style="font-size: 0.7rem; height: 22px; background: rgba(239, 68, 68, 0.1);" onclick="event.preventDefault(); event.stopPropagation(); window.mark_student_absent('${safeExamCodeAttr}', '${safeRawId}', '${safeNameAttr}')" title="Khóa tài khoản không cho thi"><i class="bi bi-person-x-fill"></i> Đánh Vắng</button>
                 </div>`;
         }
 
         let displayStt = (filterType === 'all') ? u.stt : displayIndex++;
         let isCheckedAttr = (typeof savedCheckedIds !== 'undefined' && savedCheckedIds.includes(String(u.rawId || '').toLowerCase())) ? 'checked' : '';
-        
+        let chkAttrs = (u.isSpecialStudy && !u.isActuallySub)
+            ? 'disabled title="Không áp dụng thao tác phòng thi cho SV Nghỉ học/Bảo lưu/Chuyển điểm"'
+            : isCheckedAttr;
+        let cardCursor = (u.isSpecialStudy && !u.isActuallySub) ? 'default' : 'pointer';
+
         html += `
-        <label class="d-flex align-items-center p-2 mb-2 rounded compact-student-card ${borderClass}" style="${customStyle} cursor: pointer;">
+        <label class="d-flex align-items-center p-2 mb-2 rounded compact-student-card ${borderClass}" style="${customStyle} cursor: ${cardCursor};">
             <div class="d-flex align-items-center me-2 flex-shrink-0">
-                <input type="checkbox" class="form-check-input troubleshoot-chk" value="${u.rawId}" ${isCheckedAttr} style="width: 1.1rem; height: 1.1rem; cursor: pointer; border-color: #64748b; margin-top: 0; background-color: #0f172a;">
+                <input type="checkbox" class="form-check-input troubleshoot-chk" value="${u.rawId}" ${chkAttrs} style="width: 1.1rem; height: 1.1rem; cursor: ${cardCursor}; border-color: #64748b; margin-top: 0; background-color: #0f172a;">
             </div>
             <div class="flex-grow-1" style="min-width: 0; line-height: 1.3;">
                 <div class="d-flex justify-content-between align-items-center mb-1">
@@ -10390,6 +10498,7 @@ window.open_student_control_modal = function(examCode) {
                 <button id="ts_filter_offline" class="btn text-white-50 flex-shrink-0 py-1 px-2 tab-filter-btn" onclick="window.set_troubleshoot_filter('offline')">⚫ Đứt mạng</button>
                 <button id="ts_filter_submitted" class="btn text-white-50 flex-shrink-0 py-1 px-2 tab-filter-btn" onclick="window.set_troubleshoot_filter('submitted')">🔵 Đã nộp</button>
                 <button id="ts_filter_absent" class="btn text-white-50 flex-shrink-0 py-1 px-2 tab-filter-btn" onclick="window.set_troubleshoot_filter('absent')">🚫 Vắng</button>
+                <button id="ts_filter_special_study" class="btn text-white-50 flex-shrink-0 py-1 px-2 tab-filter-btn" onclick="window.set_troubleshoot_filter('special_study')">📋 Nghỉ/Bảo lưu</button>
                 <button id="ts_filter_punished" class="btn text-white-50 flex-shrink-0 py-1 px-2 tab-filter-btn" onclick="window.set_troubleshoot_filter('punished')">🔴 Vi phạm</button>
                 
                 <button class="btn btn-success fw-bold flex-shrink-0 py-1 px-3 ms-2 shadow-sm" onclick="window.export_single_exam_scores()" style="border-radius: 8px;">
@@ -10422,7 +10531,7 @@ window.open_student_control_modal = function(examCode) {
 
 window.set_troubleshoot_filter = function(filterType) {
     window.current_troubleshoot_filter = filterType;
-    ['all', 'not_started', 'online', 'away', 'offline', 'submitted', 'absent', 'punished'].forEach(f => {
+    ['all', 'not_started', 'online', 'away', 'offline', 'submitted', 'absent', 'special_study', 'punished'].forEach(f => {
         let btn = document.getElementById('ts_filter_' + f);
         if (btn) {
             if (f === filterType) { btn.classList.add('active'); btn.classList.remove('text-white-50'); }
@@ -10431,6 +10540,199 @@ window.set_troubleshoot_filter = function(filterType) {
     });
     let searchInput = document.getElementById('ctrl_search_student');
     window.render_troubleshoot_list(searchInput ? searchInput.value : "");
+};
+
+// Phục hồi Vắng thi do đánh nhầm (gọi RPC admin_clear_absent_mark - tuyệt đối không xóa nhầm điểm thật)
+window.ts_cancel_absent = function(examCode, studentId, studentName) {
+    const cleanExamCode = String(examCode || '').trim();
+    const rawStuId = String(studentId || '').trim();
+    const lowId = rawStuId.toLowerCase();
+    const safeDisplayId = rawStuId.toUpperCase();
+    if (!cleanExamCode || !rawStuId) return;
+
+    const esc = typeof window._rcEsc === 'function'
+        ? window._rcEsc
+        : (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+    const msgHtml = `
+        <div class="text-center">
+            <div class="p-3 my-3 rounded" style="background: rgba(245, 158, 11, 0.1); border: 1px dashed #f59e0b;">
+                <div class="text-warning fw-bold fs-4 mb-1">${esc(safeDisplayId)}</div>
+                <div class="text-white fw-bold fs-5">${esc(studentName)}</div>
+            </div>
+            <p class="text-white-50 small mb-0">Hủy cờ đánh vắng (-1) để sinh viên được vào thi lại bình thường (không đụng tới điểm thi thật nếu có).</p>
+        </div>
+    `;
+
+    const executeCancel = async () => {
+        try {
+            const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+            const actorId = (typeof window._rcGetActorId === 'function' ? window._rcGetActorId() : '') || String(window.current_student_id || '').trim();
+            if (!actorId) {
+                throw new Error('Không tìm thấy mã tài khoản Giám thị đang đăng nhập để xác thực RPC.');
+            }
+
+            const { data: rpcRes, error: rpcErr } = await clientDb.rpc('admin_clear_absent_mark', {
+                p_exam_code: cleanExamCode,
+                p_student_id: rawStuId,
+                p_actor_id: actorId
+            });
+            if (rpcErr) throw rpcErr;
+            if (!rpcRes || rpcRes.success !== true) {
+                throw new Error(rpcRes?.message || 'Không thể hủy đánh vắng sinh viên này.');
+            }
+
+            let syncListWarn = false;
+            try {
+                const { data: exData, error: exErr } = await clientDb
+                    .from('online_exams')
+                    .select('absent_list')
+                    .eq('exam_code', cleanExamCode)
+                    .single();
+                if (exErr) throw exErr;
+                if (exData && exData.absent_list) {
+                    const currentList = exData.absent_list.split(',').map(s => s.trim()).filter(Boolean);
+                    const nextList = currentList.filter(item => item.toLowerCase() !== lowId);
+                    if (nextList.length !== currentList.length) {
+                        const { error: updListErr } = await clientDb
+                            .from('online_exams')
+                            .update({ absent_list: nextList.join(',') })
+                            .eq('exam_code', cleanExamCode);
+                        if (updListErr) throw updListErr;
+                    }
+                }
+            } catch (listErr) {
+                syncListWarn = true;
+                console.warn("Đã hủy vắng trên exam_results nhưng lỗi dọn absent_list:", listErr);
+            }
+
+            if (typeof window.show_toast === 'function') {
+                window.show_toast(
+                    syncListWarn
+                        ? `⚠️ Đã hủy vắng ${safeDisplayId}, nhưng chưa gỡ được khỏi absent_list`
+                        : `✅ Đã phục hồi vắng cho: ${safeDisplayId}`,
+                    syncListWarn
+                );
+            }
+            if (typeof window.fetch_troubleshoot_data === 'function') {
+                window.fetch_troubleshoot_data(cleanExamCode, true);
+            }
+        } catch (err) {
+            console.error("Lỗi hủy đánh vắng:", err);
+            alert("Lỗi khi hủy đánh vắng: " + err.message);
+        }
+    };
+
+    if (typeof window.show_alert === 'function') {
+        window.show_alert("🔓 XÁC NHẬN HỦY ĐÁNH VẮNG", msgHtml, (ans) => {
+            if (ans) executeCancel();
+        });
+    } else if (confirm(`HỦY ĐÁNH VẮNG cho ${safeDisplayId} - ${studentName}?`)) {
+        executeCancel();
+    }
+};
+
+// Phục hồi Nghỉ học / Bảo lưu / Chuyển điểm do đánh nhầm -> đưa về Đang học ('active')
+window.ts_restore_study_status = function(examCode, studentId, studentName, currentStatus) {
+    const rawStuId = String(studentId || '').trim();
+    const lowId = rawStuId.toLowerCase();
+    const safeDisplayId = rawStuId.toUpperCase();
+    if (!rawStuId) return;
+
+    const statusLabels = { dropped: 'Nghỉ học', reserved: 'Bảo lưu', credit_transfer: 'Chuyển điểm' };
+    const statusText = (window._STUDY_STATUS_META && window._STUDY_STATUS_META[currentStatus]?.label) || statusLabels[currentStatus] || 'Nghỉ/Bảo lưu';
+
+    const esc = typeof window._rcEsc === 'function'
+        ? window._rcEsc
+        : (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+    const msgHtml = `
+        <div class="text-center">
+            <div class="p-3 my-3 rounded" style="background: rgba(14, 165, 233, 0.1); border: 1px dashed #38bdf8;">
+                <div class="text-info fw-bold fs-4 mb-1">${esc(safeDisplayId)}</div>
+                <div class="text-white fw-bold fs-5">${esc(studentName)}</div>
+                <div class="text-white-50 small mt-1">Hiện tại: <b class="text-warning">${esc(statusText)}</b> → <b class="text-success">Đang học</b></div>
+            </div>
+            <p class="text-white-50 small mb-0">Trạng thái sẽ được cập nhật cố định trên bảng <b>users</b> (xóa ghi chú cũ) và sinh viên quay lại danh sách dự thi.</p>
+        </div>
+    `;
+
+    const executeRestore = async () => {
+        try {
+            const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+            const payload = {
+                study_status: 'active',
+                study_note: '',
+                study_status_at: null // Khớp chuẩn save_student_study_status & DEFAULT NULL
+            };
+
+            // 1. Khớp chính xác student_id trước (nhanh nhất, 1 request)
+            let { data: updatedRows, error: updErr } = await clientDb
+                .from('users')
+                .update(payload)
+                .eq('student_id', rawStuId)
+                .select('student_id');
+            if (updErr) throw updErr;
+
+            // 2. Dự phòng nếu student_id gốc trong DB lệch HOA/thường hoặc dư khoảng trắng đầu/cuối
+            if (!updatedRows || updatedRows.length === 0) {
+                const safePattern = rawStuId.replace(/[\\%_]/g, '\\$&');
+                const { data: candidates, error: findErr } = await clientDb
+                    .from('users')
+                    .select('student_id')
+                    .ilike('student_id', `%${safePattern}%`)
+                    .limit(50);
+                if (findErr) throw findErr;
+
+                const exactRow = (candidates || []).find(
+                    r => String(r.student_id || '').trim().toLowerCase() === lowId
+                );
+                if (!exactRow) {
+                    throw new Error(`Không tìm thấy sinh viên "${safeDisplayId}" trong bảng users (hoặc bị chặn quyền đọc RLS).`);
+                }
+
+                const retryRes = await clientDb
+                    .from('users')
+                    .update(payload)
+                    .eq('student_id', exactRow.student_id)
+                    .select('student_id');
+                if (retryRes.error) throw retryRes.error;
+                updatedRows = retryRes.data;
+            }
+
+            if (!updatedRows || updatedRows.length === 0) {
+                throw new Error('Không cập nhật được bảng users (kiểm tra quyền RLS UPDATE/SELECT trên public.users).');
+            }
+
+            // Cập nhật trực tiếp trên RAM (0 byte Egress)
+            if (Array.isArray(window.current_troubleshoot_users)) {
+                const target = window.current_troubleshoot_users.find(u => u.id === lowId);
+                if (target) {
+                    target.study_status = 'active';
+                    target.study_note = '';
+                }
+            }
+
+            if (typeof window.show_toast === 'function') {
+                window.show_toast(`✅ Đã khôi phục Đang học: ${safeDisplayId}`);
+            }
+            const searchInput = document.getElementById('ctrl_search_student');
+            if (typeof window.render_troubleshoot_list === 'function') {
+                window.render_troubleshoot_list(searchInput ? searchInput.value : "");
+            }
+        } catch (err) {
+            console.error("Lỗi khôi phục trạng thái học tập:", err);
+            alert("Lỗi khi khôi phục: " + err.message);
+        }
+    };
+
+    if (typeof window.show_alert === 'function') {
+        window.show_alert("♻️ KHÔI PHỤC ĐANG HỌC", msgHtml, (ans) => {
+            if (ans) executeRestore();
+        });
+    } else if (confirm(`Khôi phục ${safeDisplayId} - ${studentName} từ "${statusText}" về "Đang học"?`)) {
+        executeRestore();
+    }
 };
 
 window.edit_student_score = function(studentIdLower, rawId, name, currentScore, invCount) {
@@ -10643,43 +10945,58 @@ window.logout_user = function() {
         await window.sync_exam_client_status('ONLINE'); current_live_status = 'ONLINE';
     };
 
-    // 🌟 TÍCH HỢP ĂNG-TEN LẮNG NGHE LỆNH KÍCH/ĐÌNH CHỈ TỪ ADMIN (HOÀN CHỈNH)
-    let init_punish_listener = setInterval(() => {
-        // Chờ đến khi học sinh đăng nhập xong mới giương ăng-ten
-        if (window.current_student_id && typeof db !== 'undefined') {
-            clearInterval(init_punish_listener); // Dừng chờ
-            
-            if (window.active_student_punish_sub) db.removeChannel(window.active_student_punish_sub);
-            
-            window.active_student_punish_sub = db.channel('punish-' + window.current_student_id)
-                .on('postgres_changes', { 
-                    event: 'UPDATE', 
-                    schema: 'public', 
-                    table: 'exam_results', 
-                    filter: 'student_id=eq.' + window.current_student_id 
-                }, (payload) => {
-                    let r = payload.new;
-                    
-                    // Chỉ kích hoạt nếu sinh viên đang mở đúng bài thi đó
-                    if (window.is_exam_started && window.proctoring_state && r.exam_code === window.proctoring_state.exam_code) {
-                        if (r.is_absent) {
-                            if(typeof window.force_kick_student === 'function') 
-                                window.force_kick_student("🚫 ĐÌNH CHỈ THI", "Giám thị đã cấm thi và mời bạn ra khỏi phòng. Bài làm của bạn đã bị vô hiệu hóa.", true);
-                        } 
-                        else if (r.is_locked) {
-                            if(typeof window.force_kick_student === 'function') 
-                                window.force_kick_student("🔒 TÀI KHOẢN BỊ KHÓA TẠM THỜI", "Hệ thống phát hiện dấu hiệu bất thường hoặc bạn đã bị giám thị mời ra khỏi phòng.<br><br><b>Vui lòng giơ tay báo cáo giám thị để được MỞ KHÓA.</b>", false);
-                        } 
-                        else {
-                            let overlay = document.getElementById('kick_overlay');
-                            if (overlay && !r.is_absent && !r.is_locked) {
-                                overlay.remove(); // Tự động thu hồi bảng đen khi Admin ấn Mở Khóa
-                            }
-                        }
-                    }
-                }).subscribe();
+    // 🌟 KÊNH TÍN HIỆU BROADCAST SIÊU NHẸ (~100 byte, CHỈ MỞ KHI SV ĐANG THI)
+    // Đã bỏ postgres_changes trên exam_results để cắt triệt để 12–20 KB draft_data dội ngược
+    let _activeSigExam = null;
+    setInterval(() => {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        const isDoingExam = Boolean(
+            window.is_exam_started &&
+            window.proctoring_state &&
+            window.proctoring_state.exam_code &&
+            window.current_student_id
+        );
+        const curExam = isDoingExam ? String(window.proctoring_state.exam_code).trim() : null;
+
+        if (!isDoingExam || !clientDb) {
+            if (window.active_student_punish_sub && clientDb) {
+                try { clientDb.removeChannel(window.active_student_punish_sub); } catch (e) {}
+                window.active_student_punish_sub = null;
+                _activeSigExam = null;
+            }
+            return;
         }
-    }, 2000); // Cứ 2 giây kiểm tra 1 lần xem học sinh đăng nhập chưa
+
+        if (_activeSigExam === curExam && window.active_student_punish_sub) return;
+        if (window.active_student_punish_sub) {
+            try { clientDb.removeChannel(window.active_student_punish_sub); } catch (e) {}
+        }
+
+        _activeSigExam = curExam;
+        window.active_student_punish_sub = clientDb
+            .channel(`exam_sig_${curExam}`)
+            .on('broadcast', { event: 'punish' }, ({ payload }) => {
+                const r = payload || {};
+                const targetSid = String(r.student_id || '').trim().toLowerCase();
+                const mySid = String(window.current_student_id || '').trim().toLowerCase();
+                if (targetSid && targetSid !== mySid) return;
+                if (!window.is_exam_started || !window.proctoring_state || String(window.proctoring_state.exam_code).trim() !== curExam) return;
+
+                if (r.is_absent) {
+                    if (typeof window.force_kick_student === 'function') {
+                        window.force_kick_student("🚫 ĐÌNH CHỈ THI", "Giám thị đã cấm thi và mời bạn ra khỏi phòng. Bài làm của bạn đã bị vô hiệu hóa.", true);
+                    }
+                } else if (r.is_locked) {
+                    if (typeof window.force_kick_student === 'function') {
+                        window.force_kick_student("🔒 TÀI KHOẢN BỊ KHÓA TẠM THỜI", "Hệ thống phát hiện dấu hiệu bất thường hoặc bạn đã bị giám thị mời ra khỏi phòng.<br><br><b>Vui lòng giơ tay báo cáo giám thị để được MỞ KHÓA.</b>", false);
+                    }
+                } else {
+                    const overlay = document.getElementById('kick_overlay');
+                    if (overlay) overlay.remove();
+                }
+            })
+            .subscribe();
+    }, 3000);
 })();
 
 // =========================================================================
@@ -10728,12 +11045,41 @@ window.delete_student_score = function(examCode, studentId, studentName) {
                 delete window._ts_screenshot_map[lowId];
             }
 
-            const doneMsg = res.deleted > 0
+            // Gỡ mã SV khỏi online_exams.absent_list (nếu có) để báo cáo luôn khớp
+            let syncListWarn = false;
+            try {
+                const cleanExamCode = String(examCode || '').trim();
+                const { data: exData, error: exErr } = await clientDb
+                    .from('online_exams')
+                    .select('absent_list')
+                    .eq('exam_code', cleanExamCode)
+                    .single();
+                if (exErr) throw exErr;
+                if (exData && exData.absent_list) {
+                    const currentList = exData.absent_list.split(',').map(s => s.trim()).filter(Boolean);
+                    const nextList = currentList.filter(item => item.toLowerCase() !== lowId);
+                    if (nextList.length !== currentList.length) {
+                        const { error: updListErr } = await clientDb
+                            .from('online_exams')
+                            .update({ absent_list: nextList.join(',') })
+                            .eq('exam_code', cleanExamCode);
+                        if (updListErr) throw updListErr;
+                    }
+                }
+            } catch (listErr) {
+                syncListWarn = true;
+                console.warn("Đã reset exam_results nhưng lỗi dọn absent_list:", listErr);
+            }
+
+            const baseMsg = res.deleted > 0
                 ? `✅ Đã reset thành công: ${studentId.toUpperCase()} (${res.deleted} bản ghi)`
                 : `ℹ️ Không có dữ liệu cần reset cho: ${studentId.toUpperCase()}`;
+            const doneMsg = syncListWarn
+                ? `${baseMsg} (nhưng chưa gỡ được khỏi absent_list)`
+                : baseMsg;
 
             if (typeof window.show_toast === 'function') {
-                window.show_toast(doneMsg, false);
+                window.show_toast(doneMsg, syncListWarn);
             } else {
                 alert(doneMsg);
             }
@@ -13786,12 +14132,15 @@ window.duplicate_exam = async function(oldExamCode) {
 // 🚫 ADMIN: ĐÁNH VẮNG SINH VIÊN (ĐỒNG BỘ KÉP: SCORE -1 & ABSENT_LIST)
 // =========================================================================
 window.mark_student_absent = function(examCode, studentId, studentName) {
-    let sId = String(studentId).toLowerCase();
+    let rawStuId = String(studentId || '').trim();
+    let sId = rawStuId.toLowerCase();
+    let safeDisplayId = rawStuId.toUpperCase();
+    if (!rawStuId) return;
 
     let msgHtml = `
         <div class="text-center">
             <div class="p-3 my-3 rounded" style="background: rgba(239, 68, 68, 0.08); border: 1px dashed #ef4444;">
-                <div class="text-danger fw-bold fs-4 mb-1">${studentId.toUpperCase()}</div>
+                <div class="text-danger fw-bold fs-4 mb-1">${safeDisplayId}</div>
                 <div class="text-white fw-bold fs-5">${studentName}</div>
             </div>
             <p class="text-white-50 small mb-0">Hệ thống sẽ khóa tài khoản này và ghi vào danh sách vắng. Thầy có chắc chắn muốn <b>Đánh Vắng</b>?</p>
@@ -13801,27 +14150,77 @@ window.mark_student_absent = function(examCode, studentId, studentName) {
     const executeAbsent = async () => {
         try {
             const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-            
-            // BƯỚC 1: Xóa nháp cũ & Chèn cờ -1 chặn cửa (Bảo mật vật lý)
-            await clientDb.from('exam_results').delete().eq('exam_code', examCode).eq('student_id', sId);
-            const { error: err1 } = await clientDb.from('exam_results').insert([
-                { exam_code: examCode, student_id: sId, score: -1, is_submitted: true }
-            ]);
-            if (err1) throw err1;
-            
-            // BƯỚC 2: Cập nhật absent_list (Đồng bộ Báo cáo)
-            const { data: exData } = await clientDb.from('online_exams').select('absent_list').eq('exam_code', examCode).single();
-            if (exData) {
-                let currentList = exData.absent_list ? exData.absent_list.split(',').map(s => s.trim()).filter(Boolean) : [];
-                if (!currentList.includes(sId)) {
-                    currentList.push(sId);
-                    await clientDb.from('online_exams').update({ absent_list: currentList.join(',') }).eq('exam_code', examCode);
+            const actorId = typeof window._rcGetActorId === 'function' ? window._rcGetActorId() : '';
+            if (!actorId) {
+                throw new Error('Không tìm thấy student_id của tài khoản Admin đang đăng nhập để xác thực RPC (kiểm tra lại window._rcGetActorId).');
+            }
+
+            // Chặn ghi đè nếu SV vừa nộp bài thật (>= 0) trong lúc hộp xác nhận đang mở
+            const { data: existing } = await clientDb
+                .from('exam_results')
+                .select('student_id, score, is_submitted, client_status')
+                .eq('exam_code', examCode)
+                .ilike('student_id', rawStuId);
+
+            if (existing && existing.length > 0) {
+                const rec = existing[0];
+                const curScore = Number(rec.score);
+                if (rec.is_submitted === true && rec.score !== null && !isNaN(curScore) && curScore >= 0) {
+                    alert(`⚠️ Không thể đánh vắng vì ${studentName} (${safeDisplayId}) vừa nộp bài (${rec.client_status || 'Đã nộp'}, điểm: ${curScore})!`);
+                    return;
                 }
             }
-            
-            if (typeof window.show_toast === 'function') window.show_toast(`✅ Đã khóa thành công: ${studentId.toUpperCase()}`);
-            if (typeof window.fetch_troubleshoot_data === 'function') window.fetch_troubleshoot_data(examCode, true);
-            
+
+            // BƯỚC 1: Đánh vắng qua RPC quản trị (an toàn với trigger BEFORE DELETE & xử lý cả INSERT/UPDATE)
+            const { data: rpcRes, error: rpcErr } = await clientDb.rpc('admin_update_exam_score', {
+                p_exam_code: examCode,
+                p_student_id: rawStuId,
+                p_new_score: -1,
+                p_actor_id: actorId
+            });
+            if (rpcErr) throw rpcErr;
+            if (!rpcRes || rpcRes.success !== true) {
+                throw new Error(rpcRes?.message || 'Không thể đánh vắng sinh viên này.');
+            }
+
+            // BƯỚC 2: Đồng bộ absent_list (giữ tương thích Báo cáo, không phân biệt HOA/thường)
+            let syncListWarn = false;
+            try {
+                const { data: exData, error: exErr } = await clientDb
+                    .from('online_exams')
+                    .select('absent_list')
+                    .eq('exam_code', examCode)
+                    .single();
+                if (exErr) throw exErr;
+                if (exData) {
+                    let currentList = exData.absent_list
+                        ? exData.absent_list.split(',').map(s => s.trim()).filter(Boolean)
+                        : [];
+                    if (!currentList.some(item => item.toLowerCase() === sId)) {
+                        currentList.push(sId);
+                        const { error: updListErr } = await clientDb
+                            .from('online_exams')
+                            .update({ absent_list: currentList.join(',') })
+                            .eq('exam_code', examCode);
+                        if (updListErr) throw updListErr;
+                    }
+                }
+            } catch (listErr) {
+                syncListWarn = true;
+                console.warn("Đã đánh vắng trên exam_results nhưng lỗi đồng bộ absent_list:", listErr);
+            }
+
+            if (typeof window.show_toast === 'function') {
+                window.show_toast(
+                    syncListWarn
+                        ? `⚠️ Đã khóa vắng ${safeDisplayId}, nhưng chưa đồng bộ được absent_list`
+                        : `✅ Đã khóa thành công: ${safeDisplayId}`,
+                    syncListWarn
+                );
+            }
+            if (typeof window.fetch_troubleshoot_data === 'function') {
+                window.fetch_troubleshoot_data(examCode, true);
+            }
         } catch (err) {
             console.error("Lỗi đánh vắng:", err);
             alert("Lỗi khi đánh vắng: " + err.message);
@@ -14576,6 +14975,29 @@ window.toggle_roll_call_absent = async function(btn, examCode, rawStudentId, stu
                 throw new Error(rpcRes?.message || 'Không thể hủy đánh vắng sinh viên này.');
             }
 
+            // Gỡ mã SV khỏi online_exams.absent_list (nếu có) để đồng bộ với Giám sát & Báo cáo
+            try {
+                const cleanExamCode = String(examCode || '').trim();
+                const lowId = String(rawStudentId || '').trim().toLowerCase();
+                const { data: exData, error: exErr } = await clientDb
+                    .from('online_exams')
+                    .select('absent_list')
+                    .eq('exam_code', cleanExamCode)
+                    .single();
+                if (!exErr && exData && exData.absent_list) {
+                    const currentList = exData.absent_list.split(',').map(s => s.trim()).filter(Boolean);
+                    const nextList = currentList.filter(item => item.toLowerCase() !== lowId);
+                    if (nextList.length !== currentList.length) {
+                        await clientDb
+                            .from('online_exams')
+                            .update({ absent_list: nextList.join(',') })
+                            .eq('exam_code', cleanExamCode);
+                    }
+                }
+            } catch (listErr) {
+                console.warn("Đã hủy vắng trên exam_results nhưng lỗi dọn absent_list:", listErr);
+            }
+
             if (row) {
                 row.setAttribute('data-absent', '0');
                 row.style.opacity = '1';
@@ -14788,6 +15210,12 @@ window.auto_save_exam_draft = async function(forceCloud = false) {
         draftPayload.max_possible_score = parseFloat((earnedScore + remainingPotential).toFixed(2));
     }
 
+    // Giữ lại cờ Miễn cảm biến để không bị ghi đè mất khi lưu nháp
+    const curBypassKey = `${String(examCode).trim().toLowerCase()}__${String(studentId).trim().toLowerCase()}`;
+    if (window._studentSensorBypassed && window._studentSensorBypassKey === curBypassKey) {
+        draftPayload.bypass_sensor = true;
+    }
+
     // Tầng 1: Lưu tức thì vào LocalStorage (giữ thêm saved_at & questions_state cho khôi phục cục bộ)
     try {
         const localPayload = {
@@ -14805,9 +15233,9 @@ window.auto_save_exam_draft = async function(forceCloud = false) {
         localStorage.setItem('exam_draft_' + examCode, serialized);
     } catch (e) {}
 
-    // Tầng 2: Đồng bộ đám mây (chỉ 1 lệnh UPDATE duy nhất, bỏ qua nếu không có thay đổi)
-    const CLOUD_MIN_INTERVAL = 25000;
-    const FORCE_DEDUP_INTERVAL = 1500;
+    // Tầng 2: Đồng bộ đám mây (giãn nhịp 60s + gộp progress; LocalStorage vẫn lưu tức thì 0ms)
+    const CLOUD_MIN_INTERVAL = 60000;
+    const FORCE_DEDUP_INTERVAL = 5000;
     const ctxKey = `${examCode}__${studentId}`;
     const stateSig = JSON.stringify({
         e: examCode,
@@ -14848,8 +15276,11 @@ window.auto_save_exam_draft = async function(forceCloud = false) {
         try {
             const clientDb = typeof db !== 'undefined' ? db : window._supabase;
             if (!clientDb) return;
+            const calcProgress = payload.total_questions > 0
+                ? Math.round((payload.answered_count / payload.total_questions) * 100)
+                : 0;
             const { error } = await clientDb.from('exam_results')
-                .update({ draft_data: payload })
+                .update({ draft_data: payload, progress: calcProgress })
                 .eq('exam_code', targetExam)
                 .ilike('student_id', targetStudent)
                 .or('is_submitted.is.null,is_submitted.eq.false');
@@ -15085,7 +15516,11 @@ window.admin_toggle_sensor_bypass = async function(examCode, studentId, studentN
             .eq('student_id', studentId)
             .maybeSingle();
 
-        let draftObj = (existing && existing.draft_data && typeof existing.draft_data === 'object') ? { ...existing.draft_data } : {};
+        let rawDraft = existing ? existing.draft_data : null;
+        if (typeof rawDraft === 'string') {
+            try { rawDraft = JSON.parse(rawDraft); } catch (e) { rawDraft = null; }
+        }
+        let draftObj = (rawDraft && typeof rawDraft === 'object' && !Array.isArray(rawDraft)) ? { ...rawDraft } : {};
         draftObj.bypass_sensor = nextBypass;
 
         let payload = {
@@ -15105,7 +15540,7 @@ window.admin_toggle_sensor_bypass = async function(examCode, studentId, studentN
             window.current_troubleshoot_sync[studentId].bypass_sensor = nextBypass;
         }
 
-        let searchInput = document.getElementById('troubleshoot_search');
+        let searchInput = document.getElementById('ctrl_search_student') || document.getElementById('troubleshoot_search');
         if (typeof window.render_troubleshoot_list === 'function') {
             window.render_troubleshoot_list(searchInput ? searchInput.value : '');
         }
@@ -15122,10 +15557,25 @@ window.admin_toggle_sensor_bypass = async function(examCode, studentId, studentN
 };
 
 // 2. Hàm phía Sinh viên kiểm tra Miễn CB (không phân biệt hoa/thường, chịu được trùng dòng & chuỗi JSON)
-window.check_student_sensor_bypass = async function(examCode, studentId) {
+window.check_student_sensor_bypass = async function(examCode, studentId, forceCheck) {
     let targetExam = String(examCode || (window.proctoring_state && window.proctoring_state.exam_code) || '').trim();
     let targetStd = String(studentId || window.current_student_id || '').trim();
     if (!targetExam || !targetStd) return false;
+
+    // 1. Đã được miễn CB trong phiên này -> trả true ngay (0 byte Egress)
+    const bypassKey = `${targetExam.toLowerCase()}__${targetStd.toLowerCase()}`;
+    if (window._studentSensorBypassed && window._studentSensorBypassKey === bypassKey) {
+        if (typeof window.remove_hardware_sensor_lock === 'function') window.remove_hardware_sensor_lock();
+        return true;
+    }
+
+    // 2. Chặn bắn dồn dập khi đang là false (giãn tối thiểu 10s, trừ khi gọi forceCheck = true)
+    window._lastBypassCheckMap = window._lastBypassCheckMap || {};
+    const now = Date.now();
+    if (!forceCheck && window._lastBypassCheckMap[bypassKey] && (now - window._lastBypassCheckMap[bypassKey] < 10000)) {
+        return false;
+    }
+    window._lastBypassCheckMap[bypassKey] = now;
 
     try {
         const clientDb = typeof db !== 'undefined' ? db : window._supabase;
@@ -15976,36 +16426,20 @@ window.admin_force_grade_student_draft = async function(examCode, studentId, stu
     window.troubleshoot_gift_map = window.troubleshoot_gift_map || {};
     window._lastFetchedGiftExam = null;
 
-    // Hàm tải ngầm số quà tích lũy của sinh viên từ bảng users trên Supabase
-    window.load_troubleshoot_student_gifts = async function() {
+    // Đọc thẳng số quà từ RAM (fetch_troubleshoot_data đã nạp sẵn inventory — 0 byte Egress)
+    window.load_troubleshoot_student_gifts = function() {
         let curExam = window.current_troubleshoot_exam || 'DEFAULT';
-        if (window._isFetchingGifts || window._lastFetchedGiftExam === curExam) return;
-        window._isFetchingGifts = true;
+        let users = Array.isArray(window.current_troubleshoot_users) ? window.current_troubleshoot_users : [];
+        if (users.length === 0) return;
 
-        try {
-            const clientDb = typeof db !== 'undefined' ? db : window._supabase;
-            if (!clientDb) return;
-
-            const { data, error } = await clientDb.from('users').select('*');
-            if (!error && Array.isArray(data)) {
-                data.forEach(u => {
-                    if (!u.student_id) return;
-                    let cleanId = String(u.student_id).trim().toLowerCase();
-                    let giftVal = u.inventory ?? u.inventory_count ?? u.gift_count ?? u.gifts ?? u.coins ?? 0;
-                    window.troubleshoot_gift_map[cleanId] = parseInt(giftVal) || 0;
-                });
-                window._lastFetchedGiftExam = curExam;
-
-                let searchInput = document.getElementById('troubleshoot_search');
-                if (typeof window.render_troubleshoot_list === 'function') {
-                    window.render_troubleshoot_list(searchInput ? searchInput.value : '');
-                }
-            }
-        } catch (e) {
-            console.warn("Không tải được số quà sinh viên:", e);
-        } finally {
-            window._isFetchingGifts = false;
-        }
+        window.troubleshoot_gift_map = window.troubleshoot_gift_map || {};
+        users.forEach(u => {
+            let cleanId = String(u.rawId || u.id || u.student_id || '').trim().toLowerCase();
+            if (!cleanId) return;
+            let giftVal = u.inventory ?? u.inventory_count ?? u.gift_count ?? u.gifts ?? u.coins ?? 0;
+            window.troubleshoot_gift_map[cleanId] = parseInt(giftVal, 10) || 0;
+        });
+        window._lastFetchedGiftExam = curExam;
     };
 
     window.render_troubleshoot_list = function(searchQuery) {
@@ -16803,7 +17237,7 @@ window.export_exam_to_word = async function(examCode) {
                 .select('draft_data')
                 .eq('exam_code', examCode)
                 .not('draft_data', 'is', null)
-                .limit(20);
+                .limit(3);
 
             if (Array.isArray(sampleRes)) {
                 for (let row of sampleRes) {
@@ -16852,10 +17286,18 @@ window.export_exam_to_word = async function(examCode) {
                 }
             }
 
-            // 3C. Thử tải trực tiếp từ bảng 'questions' hoặc 'question_bank' trên Supabase
+            // 3C. Tận dụng cache IndexedDB nếu đọc bảng 'questions' (0 byte Egress từ lần mở thứ 2)
             if (masterBank.length === 0 && ex.subject_key) {
                 for (let tbl of ['questions', 'question_bank', 'quiz_questions', 'mcq_questions']) {
                     try {
+                        if (tbl === 'questions' && typeof window.fetch_questions_cached === 'function') {
+                            const cachedRows = await window.fetch_questions_cached(ex.subject_key);
+                            if (Array.isArray(cachedRows) && cachedRows.length > 0) {
+                                masterBank = cachedRows;
+                                break;
+                            }
+                            continue;
+                        }
                         const { data: qRows, error: qErr } = await clientDb.from(tbl).select('*').eq('subject_key', ex.subject_key).limit(500);
                         if (!qErr && Array.isArray(qRows) && qRows.length > 0) {
                             masterBank = qRows;
@@ -18385,28 +18827,36 @@ window.open_paper_quick_grader_modal = function() {
     try { savedObj = JSON.parse(localStorage.getItem(storageKey)); } catch (e) {}
 
     if (!savedObj || !savedObj.keys || Object.keys(savedObj.keys).length === 0) {
-        window.execute_word_exam_generation();
-        try { savedObj = JSON.parse(localStorage.getItem(storageKey)); } catch (e) {}
+        return window.show_toast?.(
+            "⚠️ Chưa có Ma trận Đáp án! Hãy bấm 'TẢI FILE WORD / PDF' trước để hệ thống sinh và lưu đáp án các mã đề.",
+            true
+        );
     }
 
-    if (!savedObj || !savedObj.keys) {
-        return window.show_toast("⚠️ Hãy bấm 'TẢI FILE WORD NGAY' trước để hệ thống lưu Ma trận Đáp án các mã đề!", true);
-    }
+    window._escGraderHtml = window._escGraderHtml || function(s) {
+        return String(s ?? '')
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    };
+    window._lastPaperGradeScore = null;
+    window._lastPaperGradeMeta = null;
 
     let modalId = 'paper_quick_grader_modal';
     let old = document.getElementById(modalId);
     if (old) old.remove();
 
+    let esc = window._escGraderHtml;
+    let examCodeEsc = esc(data.exam.exam_code);
     let versionCodes = Object.keys(savedObj.keys);
-    let versionOptions = versionCodes.map(c => `<option value="${c}">Mã đề ${c} (${savedObj.keys[c].length} câu)</option>`).join('');
+    let versionOptions = versionCodes.map(c => `<option value="${esc(c)}">Mã đề ${esc(c)} (${(savedObj.keys[c] || []).length} câu)</option>`).join('');
 
     let html = `
     <div id="${modalId}" class="position-fixed top-0 start-0 w-100 h-100 d-flex flex-column animate__animated animate__fadeIn" style="background: rgba(15, 23, 42, 0.96); z-index: 99999999; height: 100dvh;">
         <div class="d-flex justify-content-between align-items-center p-3 border-bottom border-secondary bg-dark flex-shrink-0">
-            <button type="button" class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 border-0" onclick="document.getElementById('${modalId}').remove()">
+            <button type="button" class="btn btn-sm text-light fw-bold d-flex align-items-center p-1 border-0" onclick="window._lastPaperGradeScore=null; window._lastPaperGradeMeta=null; document.getElementById('${modalId}').remove()">
                 <i class="bi bi-chevron-left fs-4"></i><span class="ms-1">Quay lại</span>
             </button>
-            <h6 class="fw-bold text-warning mb-0 text-uppercase">⚡ CHẤM NHANH BÀI THI GIẤY — ${data.exam.exam_code}</h6>
+            <h6 class="fw-bold text-warning mb-0 text-uppercase">⚡ CHẤM NHANH BÀI THI GIẤY — ${examCodeEsc}</h6>
             <div></div>
         </div>
 
@@ -18455,28 +18905,49 @@ window.open_paper_quick_grader_modal = function() {
 };
 
 window.live_grade_paper_input = function() {
+    window._lastPaperGradeScore = null;
+    window._lastPaperGradeMeta = null;
+
     let data = window.current_word_export_data;
     if (!data || !data.exam) return;
 
-    let savedObj = JSON.parse(localStorage.getItem('paper_exam_keys_' + data.exam.exam_code) || '{}');
+    let savedObj = {};
+    try { savedObj = JSON.parse(localStorage.getItem('paper_exam_keys_' + data.exam.exam_code) || '{}'); } catch (e) {}
+
     let vCode = document.getElementById('grader_version_code')?.value;
     let keyArr = (savedObj.keys && savedObj.keys[vCode]) || [];
     let inputEl = document.getElementById('grader_raw_answers');
     let box = document.getElementById('grader_live_result_box');
     let counter = document.getElementById('grader_char_counter');
-    if (!inputEl || !box || keyArr.length === 0) return;
+    if (!inputEl || !box) return;
+
+    if (keyArr.length === 0) {
+        if (counter) counter.innerText = 'Mã đề chưa có đáp án';
+        box.innerHTML = `<div class="text-warning py-3">Không tìm thấy đáp án cho mã đề đã chọn.</div>`;
+        return;
+    }
 
     let cleanInput = inputEl.value.toUpperCase().replace(/[^A-H\-0\s]/g, '').replace(/\s+/g, '');
     if (inputEl.value !== cleanInput) inputEl.value = cleanInput;
 
     let totalQ = keyArr.length;
-    if (counter) counter.innerText = `Đã nhập: ${cleanInput.length} / ${totalQ} câu`;
+    if (counter) {
+        let extra = cleanInput.length - totalQ;
+        counter.innerHTML = extra > 0
+            ? `<span class="text-warning">Đã nhập: ${cleanInput.length} / ${totalQ} câu (thừa ${extra} ký tự)</span>`
+            : `Đã nhập: ${cleanInput.length} / ${totalQ} câu`;
+    }
 
     if (cleanInput.length === 0) {
         box.innerHTML = `<div class="text-white-50 py-3">Nhập chuỗi đáp án của sinh viên ở ô trên để xem điểm tức thì...</div>`;
         return;
     }
 
+    let esc = window._escGraderHtml || function(s) {
+        return String(s ?? '')
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    };
     let correctCount = 0;
     let detailBadges = '';
 
@@ -18486,16 +18957,24 @@ window.live_grade_paper_input = function() {
         let isRight = stuAns === trueAns;
         if (isRight) correctCount++;
 
-        let bg = stuAns === '_' ? 'background:#1e293b; color:#64748b;' : (isRight ? 'background:rgba(16,185,129,0.2); border:1px solid #10b981; color:#4ade80;' : 'background:rgba(239,68,68,0.2); border:1px solid #ef4444; color:#f87171;');
+        let bg = stuAns === '_'
+            ? 'background:#1e293b; color:#64748b;'
+            : (isRight
+                ? 'background:rgba(16,185,129,0.2); border:1px solid #10b981; color:#4ade80;'
+                : 'background:rgba(239,68,68,0.2); border:1px solid #ef4444; color:#f87171;');
         detailBadges += `
         <div class="p-1 rounded text-center" style="${bg} min-width: 54px; font-size: 0.72rem; font-weight: 700;">
             <div>C.${i + 1}</div>
-            <div>${stuAns} ${!isRight && stuAns !== '_' ? `<span class="text-warning">(${trueAns})</span>` : ''}</div>
+            <div>${esc(stuAns)} ${!isRight && stuAns !== '_' ? `<span class="text-warning">(${esc(trueAns)})</span>` : ''}</div>
         </div>`;
     }
 
-    let score10 = ((correctCount / totalQ) * 10);
+    let score10 = (correctCount / totalQ) * 10;
     window._lastPaperGradeScore = Number(score10.toFixed(2));
+    window._lastPaperGradeMeta = {
+        exam_code: data.exam.exam_code,
+        version_code: vCode
+    };
 
     box.innerHTML = `
         <div class="d-flex justify-content-around align-items-center mb-3 pb-2 border-bottom border-secondary">
@@ -18514,15 +18993,22 @@ window.live_grade_paper_input = function() {
 
 window.save_paper_grade_to_supabase = async function() {
     let data = window.current_word_export_data;
+    if (!data || !data.exam) return window.show_toast?.("⚠️ Không xác định được phòng thi hiện tại!", true);
+
     let sid = document.getElementById('grader_student_id')?.value?.trim();
     let vCode = document.getElementById('grader_version_code')?.value;
     let score = window._lastPaperGradeScore;
+    let meta = window._lastPaperGradeMeta;
 
-    if (!sid) return window.show_toast("⚠️ Vui lòng nhập Mã Sinh Viên để lưu điểm!", true);
-    if (score === undefined || score === null) return window.show_toast("⚠️ Vui lòng nhập chuỗi đáp án của SV trước!", true);
+    if (!sid) return window.show_toast?.("⚠️ Vui lòng nhập Mã Sinh Viên để lưu điểm!", true);
+    if (score === undefined || score === null || !meta || meta.exam_code !== data.exam.exam_code || meta.version_code !== vCode) {
+        return window.show_toast?.("⚠️ Vui lòng nhập chuỗi đáp án của SV trước!", true);
+    }
+
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    if (!clientDb) return window.show_toast?.("❌ Chưa kết nối được Supabase!", true);
 
     try {
-        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
         const payload = {
             exam_code: data.exam.exam_code,
             student_id: sid,
@@ -18536,12 +19022,17 @@ window.save_paper_grade_to_supabase = async function() {
         const { error } = await clientDb.from('exam_results').upsert(payload, { onConflict: 'exam_code,student_id' });
         if (error) throw error;
 
-        window.show_toast(`✅ Đã lưu điểm ${score}đ cho SV ${sid} (Mã đề ${vCode})!`);
-        document.getElementById('grader_student_id').value = '';
-        document.getElementById('grader_raw_answers').value = '';
+        window.show_toast?.(`✅ Đã lưu điểm ${score}đ cho SV ${sid} (Mã đề ${vCode})!`);
+        const sidEl = document.getElementById('grader_student_id');
+        const rawEl = document.getElementById('grader_raw_answers');
+        if (sidEl) sidEl.value = '';
+        if (rawEl) rawEl.value = '';
+        window._lastPaperGradeScore = null;
+        window._lastPaperGradeMeta = null;
         window.live_grade_paper_input();
+        sidEl?.focus();
     } catch (e) {
-        window.show_toast("❌ Lỗi lưu điểm: " + e.message, true);
+        window.show_toast?.("❌ Lỗi lưu điểm: " + (e?.message || e), true);
     }
 };
 
@@ -18716,6 +19207,7 @@ window.save_paper_grade_to_supabase = async function() {
             try {
                 for (let i = 0; i < storage.length; i++) {
                     const k = storage.key(i);
+                    if (!k || k.startsWith('paper_exam_keys_') || k.startsWith('sb-')) continue;
                     const raw = storage.getItem(k);
                     if (raw && raw.startsWith('{') && raw.includes('"student_id"')) {
                         candidates.push(JSON.parse(raw));
@@ -18746,12 +19238,25 @@ window.save_paper_grade_to_supabase = async function() {
         return 'global';
     };
 
+    const CLASS_SUBJECTS_TTL_MS = 5 * 60 * 1000;
+
     window.load_class_subjects_map = async function(force = false) {
         const clientDb = getDb();
         const teacherId = await window.get_current_teacher_rbac_id(clientDb);
         const switchedAccount = _loadedForTeacherId !== null && _loadedForTeacherId !== teacherId;
 
-        if (!switchedAccount && _lastClassSubjectsFetchAt > 0 && window._class_subjects_loaded && !force) {
+        if (switchedAccount) {
+            window._class_subjects_map = {};
+            window._class_subjects_loaded = false;
+            _lastClassSubjectsFetchAt = 0;
+        }
+
+        if (
+            !switchedAccount &&
+            !force &&
+            window._class_subjects_loaded &&
+            Date.now() - _lastClassSubjectsFetchAt < CLASS_SUBJECTS_TTL_MS
+        ) {
             setTimeout(() => window.refresh_all_class_subject_badges_in_dom?.(), 150);
             return window._class_subjects_map;
         }
@@ -18783,7 +19288,6 @@ window.save_paper_grade_to_supabase = async function() {
                     _lastClassSubjectsFetchAt = Date.now();
                     window.refresh_all_class_subject_badges_in_dom();
                     setTimeout(() => window.refresh_all_class_subject_badges_in_dom(), 150);
-                    setTimeout(() => window.refresh_all_class_subject_badges_in_dom(), 500);
                 }
             } catch (e) {
                 console.warn('Không tải được class_subjects:', e);
@@ -18827,8 +19331,8 @@ window.save_paper_grade_to_supabase = async function() {
      * Gắn trực tiếp vào thanh tiêu đề của từng lớp trong Quản lý Lớp/Người dùng.
      */
     window.render_class_subject_header_controls = function(className) {
-        if (!_classSubjectsLoadingPromise && Date.now() - _lastClassSubjectsFetchAt > 3000) {
-            window.load_class_subjects_map(true);
+        if (!_classSubjectsLoadingPromise && Date.now() - _lastClassSubjectsFetchAt > 5 * 60 * 1000) {
+            window.load_class_subjects_map(false);
         }
         const cleanClass = String(className || '').trim();
         const k = normKey(cleanClass);
@@ -18840,8 +19344,9 @@ window.save_paper_grade_to_supabase = async function() {
         const btnHtml = `
             <button type="button"
                 class="btn btn-class-subj-circle ms-2"
+                data-class-name="${escHtml(cleanClass)}"
                 title="Cấu hình môn học của lớp ${escHtml(cleanClass)}"
-                onclick="event.stopPropagation(); window.open_class_subjects_modal('${escHtml(cleanClass).replace(/'/g, "\\'")}')">
+                onclick="event.stopPropagation(); window.open_class_subjects_modal(this.dataset.className)">
                 <i class="bi bi-journal-bookmark" style="font-size: 0.9rem;"></i>
             </button>`;
 
@@ -19026,11 +19531,15 @@ window.save_paper_grade_to_supabase = async function() {
         await window.load_class_subjects_map(true);
         const clientDb = getDb();
 
+        const escLikeLocal = (v) => String(v || '').replace(/[\\%_]/g, '\\$&');
+        const normSubjLocal = (v) => String(v || '').trim().toLowerCase();
+        const normIdLocal = (v) => String(v || '').trim().toLowerCase();
+
         // 1. Lấy dữ liệu phân quyền hiện tại của giảng viên (dùng select('*') khớp 19 cột thực tế)
         const { data: teacherRow, error: tErr } = await clientDb
             .from('users')
             .select('*')
-            .ilike('student_id', String(teacherId).trim())
+            .ilike('student_id', escLikeLocal(String(teacherId).trim()))
             .maybeSingle();
 
         if (tErr || !teacherRow) {
@@ -19041,7 +19550,7 @@ window.save_paper_grade_to_supabase = async function() {
         let classList = Array.isArray(allClasses) && allClasses.length > 0 ? allClasses : [];
         if (classList.length === 0) {
             const [{ data: uRows }, { data: cRows }] = await Promise.all([
-                clientDb.from('users').select('class_code').not('class_code', 'is', null),
+                clientDb.from('users').select('class_code').not('class_code', 'is', null).range(0, 4999),
                 clientDb.from('classes').select('class_code')
             ]);
             const clsSet = new Set(Object.keys(window._class_subjects_map));
@@ -19059,16 +19568,17 @@ window.save_paper_grade_to_supabase = async function() {
         }
 
         // 3. Khởi tạo bản sao làm việc của ma trận { "CLASS_A": ["subj1", "subj2"] }
+        const allSubjects = window.get_all_system_subjects();
+        const subjKeyLookup = new Map(allSubjects.map(s => [normSubjLocal(s.key), s.key]));
         const matrixState = {};
         const rawMatrix = teacherRow.rbac_class_subject_matrix;
         if (rawMatrix && typeof rawMatrix === 'object' && !Array.isArray(rawMatrix)) {
             Object.keys(rawMatrix).forEach(cls => {
                 const arr = Array.isArray(rawMatrix[cls]) ? rawMatrix[cls] : [];
-                if (arr.length > 0) matrixState[normKey(cls)] = [...new Set(arr)];
+                const mapped = arr.map(s => subjKeyLookup.get(normSubjLocal(s)) || String(s).trim()).filter(Boolean);
+                if (mapped.length > 0) matrixState[normKey(cls)] = [...new Set(mapped)];
             });
         }
-
-        const allSubjects = window.get_all_system_subjects();
         let activeClass = Object.keys(matrixState)[0] || classList[0] || '';
 
         const modalId = 'rbac_matrix_studio_modal';
@@ -19148,9 +19658,9 @@ window.save_paper_grade_to_supabase = async function() {
             const filtered = classList.filter(c => !kw || c.toLowerCase().includes(kw));
 
             classCol.innerHTML = filtered.map(cls => {
-                const clsPlan = new Set(window.get_subjects_of_class(cls));
+                const clsPlan = new Set(window.get_subjects_of_class(cls).map(normSubjLocal));
                 const assigned = matrixState[cls] || [];
-                const hasException = assigned.some(s => !clsPlan.has(s));
+                const hasException = assigned.some(s => !clsPlan.has(normSubjLocal(s)));
                 const isActive = cls === activeClass;
 
                 return `
@@ -19188,15 +19698,15 @@ window.save_paper_grade_to_supabase = async function() {
                 subjCol.innerHTML = `<div class="text-white-50 text-center py-5">Chưa có lớp nào trong hệ thống.</div>`;
                 return;
             }
-            const clsPlanSet = new Set(window.get_subjects_of_class(activeClass));
-            const assignedSet = new Set(matrixState[activeClass] || []);
+            const clsPlanSet = new Set(window.get_subjects_of_class(activeClass).map(normSubjLocal));
+            const assignedSet = new Set((matrixState[activeClass] || []).map(normSubjLocal));
 
             // Chia 2 nhóm: Sáng rõ (Thuộc CT lớp) ở trên — Làm mờ (Ngoài CT lớp) ở dưới
-            const inPlanSubjects = allSubjects.filter(s => clsPlanSet.has(s.key));
-            const outPlanSubjects = allSubjects.filter(s => !clsPlanSet.has(s.key));
+            const inPlanSubjects = allSubjects.filter(s => clsPlanSet.has(normSubjLocal(s.key)));
+            const outPlanSubjects = allSubjects.filter(s => !clsPlanSet.has(normSubjLocal(s.key)));
 
             const buildSubjectCard = (s, isOutOfPlan) => {
-                const checked = assignedSet.has(s.key);
+                const checked = assignedSet.has(normSubjLocal(s.key));
                 let tagHtml = '';
                 if (isOutOfPlan) {
                     tagHtml = checked
@@ -19317,9 +19827,16 @@ window.save_paper_grade_to_supabase = async function() {
                         assigned_subjects: flatSubjects,
                         rbac_config: nextRbacConfig
                     })
-                    .ilike('student_id', String(teacherId).trim());
+                    .ilike('student_id', escLikeLocal(String(teacherId).trim()));
 
                 if (error) throw error;
+                window.reset_strict_teacher_scope_cache?.();
+                const currentTeacherId = await window.get_current_teacher_rbac_id(clientDb);
+                if (normIdLocal(currentTeacherId) === normIdLocal(teacherId) && window.current_user_obj) {
+                    window.current_user_obj.rbac_class_subject_matrix = matrixState;
+                    window.current_user_obj.assigned_subjects = flatSubjects;
+                    window.current_user_obj.rbac_config = nextRbacConfig;
+                }
                 document.getElementById(modalId)?.remove();
                 window.show_toast?.(`✅ Đã lưu Ma trận Lớp × Môn (${flatClasses.length} lớp, ${flatSubjects.length} môn)!`);
             } catch (err) {
@@ -19354,39 +19871,53 @@ window.save_paper_grade_to_supabase = async function() {
         const u = userObj || window.current_user_obj || window.currentUser || {};
         const role = String(u.role || window.current_user_role || '').toLowerCase();
 
-        // Admin toàn quyền xem mọi phòng thi & thùng rác
         if (role === 'admin' || role === 'superadmin') return true;
         if (!examRow) return false;
 
-        const examSubj = String(examRow.subject_key || '').trim();
-        const examTargets = parseExamTargetClasses(examRow.allowed_users);
-        const matrix = u.rbac_class_subject_matrix;
+        const normSubj = (v) => String(v || '').trim().toLowerCase();
+        const safeParseObj = (val) => {
+            if (!val) return null;
+            if (typeof val === 'object' && !Array.isArray(val)) return val;
+            if (typeof val === 'string') {
+                try {
+                    const p = JSON.parse(val);
+                    return (p && typeof p === 'object' && !Array.isArray(p)) ? p : null;
+                } catch (_) { return null; }
+            }
+            return null;
+        };
 
-        // ƯU TIÊN 1: Kiểm tra chặt theo đúng cặp (Lớp phụ trách × Môn được dạy ở lớp đó)
-        if (matrix && typeof matrix === 'object' && Object.keys(matrix).length > 0) {
-            // Chuẩn hóa key của ma trận
+        const examSubj = normSubj(examRow.subject_key);
+        const examTargets = parseExamTargetClasses(examRow.allowed_users);
+        const isOpenToAll =
+            examTargets.length === 0 ||
+            examTargets.includes('ALL') ||
+            examTargets.includes('TẤT CẢ') ||
+            examTargets.includes('*');
+
+        const matrix = safeParseObj(u.rbac_class_subject_matrix)
+            || safeParseObj(safeParseObj(u.rbac_config)?.class_subject_matrix);
+
+        if (matrix && Object.keys(matrix).length > 0) {
             const normMatrix = {};
             Object.keys(matrix).forEach(cls => {
-                normMatrix[normKey(cls)] = Array.isArray(matrix[cls]) ? matrix[cls] : [];
+                normMatrix[normKey(cls)] = (Array.isArray(matrix[cls]) ? matrix[cls] : []).map(normSubj).filter(Boolean);
             });
 
-            // Nếu phòng thi mở ALL: chỉ cho xem nếu giảng viên có dạy môn này ở ít nhất 1 lớp
-            if (examTargets.length === 0 || examTargets.includes('ALL') || examTargets.includes('TẤT CẢ')) {
+            if (isOpenToAll) {
                 return Object.values(normMatrix).some(subjs => subjs.includes(examSubj));
             }
 
-            // Phải tồn tại ít nhất 1 lớp của phòng thi nằm trong ma trận VÀ lớp đó có đúng môn examSubj
             return examTargets.some(cls => {
                 const allowedSubjsForClass = normMatrix[cls];
                 return Array.isArray(allowedSubjsForClass) && allowedSubjsForClass.includes(examSubj);
             });
         }
 
-        // FALLBACK (tài khoản giảng viên cũ chưa cấu hình ma trận): giao của allowed_classes & allowed_subjects
-        const oldSubjs = Array.isArray(u.allowed_subjects) ? u.allowed_subjects : [];
-        const oldClasses = (Array.isArray(u.allowed_classes) ? u.allowed_classes : []).map(normKey);
+        const oldSubjs = (Array.isArray(u.allowed_subjects) ? u.allowed_subjects : []).map(normSubj).filter(Boolean);
+        const oldClasses = (Array.isArray(u.allowed_classes) ? u.allowed_classes : []).map(normKey).filter(Boolean);
         const subjOk = oldSubjs.length === 0 || oldSubjs.includes(examSubj);
-        const classOk = oldClasses.length === 0 || examTargets.includes('ALL') || examTargets.some(c => oldClasses.includes(c));
+        const classOk = oldClasses.length === 0 || isOpenToAll || examTargets.some(c => oldClasses.includes(c));
         return subjOk && classOk;
     };
 
@@ -19531,6 +20062,14 @@ window.save_paper_grade_to_supabase = async function() {
                 let fetchedClassesOk = false;
 
                 // Bước 2: Chỉ tải từ Supabase đúng các lớp & sinh viên nằm trong phạm vi được phép
+                const escapeOrIlike = (v) =>
+                    String(v || '').trim().replace(/[\\%_]/g, '\\$&').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+                const chunkArr = (arr, size = 60) => {
+                    const out = [];
+                    for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+                    return out;
+                };
+
                 if (clientDb) {
                     const SAFE_STU_COLS = 'student_id, full_name, role, class_code, nganh_hoc, khoa_hoc, rbac_config, permissions';
 
@@ -19548,38 +20087,53 @@ window.save_paper_grade_to_supabase = async function() {
                             fetchedClassesOk = true;
                         }
                     } else if (initialClasses.size > 0 || createdStudentIds.size > 0) {
-                        const orFilters = [];
-                        initialClasses.forEach(c => {
-                            const safeCls = String(c).replace(/"/g, '').trim();
-                            if (safeCls) orFilters.push(`class_code.ilike."${safeCls}"`);
-                        });
-                        createdStudentIds.forEach(sid => {
-                            const safeSid = String(sid).replace(/"/g, '').trim();
-                            if (safeSid) orFilters.push(`student_id.ilike."${safeSid}"`);
-                        });
+                        const classOrFilters = Array.from(initialClasses)
+                            .map(c => escapeOrIlike(c))
+                            .filter(Boolean)
+                            .map(safeCls => `class_code.ilike."${safeCls}"`);
 
-                        const classQueryCandidates = Array.from(new Set(
-                            Array.from(initialClasses).flatMap(c => [c, c.toLowerCase()])
-                        ));
+                        const sidOrFilters = Array.from(createdStudentIds)
+                            .map(sid => escapeOrIlike(sid))
+                            .filter(Boolean)
+                            .map(safeSid => `student_id.ilike."${safeSid}"`);
 
-                        const queries = [
-                            orFilters.length > 0
-                                ? clientDb.from('users').select(SAFE_STU_COLS).or(orFilters.join(',')).range(0, 4999)
-                                : Promise.resolve({ data: [] }),
-                            classQueryCandidates.length > 0
-                                ? clientDb.from('classes').select('class_code, class_name, subjects').in('class_code', classQueryCandidates)
-                                : Promise.resolve({ data: [] })
-                        ];
+                        const allUserFilterChunks = chunkArr([...classOrFilters, ...sidOrFilters], 60);
+                        const allClassFilterChunks = chunkArr(classOrFilters, 60);
 
-                        const [uRes, cRes] = await Promise.all(queries);
-                        if (!uRes.error && Array.isArray(uRes.data)) {
-                            scopedUsersRows = uRes.data;
-                            fetchedUsersOk = true;
+                        const [uResults, cResults] = await Promise.all([
+                            Promise.all(allUserFilterChunks.map(ch =>
+                                clientDb.from('users').select(SAFE_STU_COLS).or(ch.join(',')).range(0, 4999)
+                            )),
+                            Promise.all(allClassFilterChunks.map(ch =>
+                                clientDb.from('classes').select('class_code, class_name, subjects').or(ch.join(','))
+                            ))
+                        ]);
+
+                        const seenSid = new Set();
+                        let allUsersOk = true;
+                        for (const r of uResults) {
+                            if (r.error || !Array.isArray(r.data)) { allUsersOk = false; continue; }
+                            r.data.forEach(row => {
+                                const k = normId(row.student_id);
+                                if (!k || seenSid.has(k)) return;
+                                seenSid.add(k);
+                                scopedUsersRows.push(row);
+                            });
                         }
-                        if (!cRes.error && Array.isArray(cRes.data)) {
-                            scopedClassesRows = cRes.data;
-                            fetchedClassesOk = true;
+                        fetchedUsersOk = allUsersOk || allUserFilterChunks.length === 0;
+
+                        const seenCls = new Set();
+                        let allClassesOk = true;
+                        for (const r of cResults) {
+                            if (r.error || !Array.isArray(r.data)) { allClassesOk = false; continue; }
+                            r.data.forEach(row => {
+                                const k = normKey(row.class_code || row.class_name);
+                                if (!k || seenCls.has(k)) return;
+                                seenCls.add(k);
+                                scopedClassesRows.push(row);
+                            });
                         }
+                        fetchedClassesOk = allClassesOk || allClassFilterChunks.length === 0;
                     }
                 }
 
@@ -20032,6 +20586,7 @@ window.save_paper_grade_to_supabase = async function() {
                                     <select id="ts_role" class="form-select unified-input">
                                         <option value="medical" selected>Sinh viên / Học viên (medical)</option>
                                         <option value="k12">Học sinh phổ thông (k12)</option>
+                                        <option value="student">Học viên chung (student)</option>
                                     </select>
                                 </div>
                                 <div class="col-12 col-sm-7 px-0 pe-sm-1 mt-2">
@@ -20251,6 +20806,7 @@ window.save_paper_grade_to_supabase = async function() {
                         }
                     }
                     window.reset_strict_teacher_scope_cache?.();
+                    window.clear_users_cache?.();
                     window._adminCreatorCacheTs = 0;
                     createdCount++;
 
@@ -20500,19 +21056,21 @@ window.save_paper_grade_to_supabase = async function() {
         selectedClasses = [],
         onChange = null
     }) {
-        await window.load_class_subjects_map(true);
+        await window.load_class_subjects_map(false);
         const scope = await window.get_strict_teacher_scope(true);
 
         const container = document.getElementById(containerId);
         if (!container) return;
 
+        const normSubj = (v) => String(v || '').trim().toLowerCase();
         const cleanSubj = String(subjectKey || '').trim();
+        const cleanSubjNorm = normSubj(cleanSubj);
         const subjName = (window.subjectConfig && window.subjectConfig[cleanSubj]?.name) || cleanSubj || 'môn này';
 
         const combinedPool = Array.from(new Set([
             ...(allClasses || []).map(normKey),
             ...Array.from(scope.managedClasses)
-        ])).filter(c => c && c !== 'ALL' && c !== 'TẤT CẢ').sort();
+        ])).filter(c => c && c !== 'ALL' && c !== 'TẤT CẢ' && c !== '*').sort();
 
         const visibleClasses = scope.isAdmin
             ? combinedPool
@@ -20528,6 +21086,9 @@ window.save_paper_grade_to_supabase = async function() {
                     <i class="bi bi-shield-lock-fill me-1"></i>
                     Bạn chưa được phân quyền hoặc chưa tạo lớp nào.
                 </div>`;
+            const warnBox = warningBoxId ? document.getElementById(warningBoxId) : null;
+            if (warnBox) { warnBox.style.display = 'none'; warnBox.innerHTML = ''; }
+            if (typeof onChange === 'function') onChange([], []);
             return;
         }
 
@@ -20536,7 +21097,8 @@ window.save_paper_grade_to_supabase = async function() {
 
         visibleClasses.forEach(cls => {
             const clsSubjs = scope.matrix[cls] || window.get_subjects_of_class(cls) || [];
-            if (!cleanSubj || clsSubjs.includes(cleanSubj)) {
+            const clsSubjSet = new Set(clsSubjs.map(normSubj).filter(Boolean));
+            if (!cleanSubjNorm || clsSubjSet.has(cleanSubjNorm)) {
                 matchingClasses.push({ cls, clsSubjs, isMismatch: false });
             } else {
                 otherOwnedClasses.push({ cls, clsSubjs, isMismatch: true });
@@ -20645,3 +21207,632 @@ window.save_paper_grade_to_supabase = async function() {
         return true;
     };
 })();
+
+// =========================================================================
+// 💾 TỐI ƯU EGRESS #1: LƯU NHÁP THROTTLE + GỘP PROGRESS + CHẶN GHI LẶP
+// =========================================================================
+window._EGRESS_CFG = Object.assign({
+    USE_SEPARATE_DRAFT_TABLE: false, // Đổi thành true CHỈ SAU KHI đã tạo bảng public.exam_drafts
+    DRAFT_SYNC_INTERVAL_MS: 25000    // Đẩy lên server tối đa 1 lần / 25 giây khi có thay đổi
+}, window._EGRESS_CFG || {});
+
+window._draftSyncState = window._draftSyncState || {};
+
+window._escapeSqlLike = window._escapeSqlLike || ((v) => String(v || '').replace(/[\\%_]/g, '\\$&'));
+
+window._getDraftKey = function(examCode, studentId) {
+    return `${String(examCode || '').trim()}::${String(studentId || '').trim().toLowerCase()}`;
+};
+
+window.queue_exam_draft_sync = function(examCode, studentId, draftData, progressPct) {
+    const cleanExam = String(examCode || '').trim();
+    const cleanSid = String(studentId || '').trim();
+    if (!cleanExam || !cleanSid) return;
+
+    const key = window._getDraftKey(cleanExam, cleanSid);
+    const interval = Number(window._EGRESS_CFG.DRAFT_SYNC_INTERVAL_MS) || 25000;
+    const st = window._draftSyncState[key] || {
+        examCode: cleanExam,
+        studentId: cleanSid,
+        pending: null,
+        lastSentHash: null,
+        lastSentAt: 0,
+        timer: null,
+        inFlight: false
+    };
+    st.examCode = cleanExam;
+    st.studentId = cleanSid;
+    window._draftSyncState[key] = st;
+
+    let hash;
+    try { hash = JSON.stringify({ d: draftData, p: progressPct }); } catch (_) { hash = String(Date.now()); }
+
+    if (hash === st.lastSentHash && !st.pending) return;
+    st.pending = { draft_data: draftData, progress: progressPct, hash };
+
+    const elapsed = Date.now() - st.lastSentAt;
+    if (elapsed >= interval && !st.inFlight) {
+        window.flush_exam_draft(cleanExam, cleanSid).catch(() => {});
+        return;
+    }
+
+    if (!st.timer) {
+        const waitMs = Math.max(1000, interval - elapsed);
+        st.timer = setTimeout(() => {
+            st.timer = null;
+            window.flush_exam_draft(cleanExam, cleanSid).catch(() => {});
+        }, waitMs);
+    }
+};
+
+window.flush_exam_draft = async function(examCode, studentId) {
+    const cleanExam = String(examCode || '').trim();
+    const cleanSid = String(studentId || '').trim();
+    if (!cleanExam || !cleanSid) return false;
+
+    const key = window._getDraftKey(cleanExam, cleanSid);
+    const st = window._draftSyncState[key];
+    if (!st) return false;
+
+    if (st.timer) {
+        clearTimeout(st.timer);
+        st.timer = null;
+    }
+    if (!st.pending || st.inFlight) return false;
+    if (st.pending.hash === st.lastSentHash) {
+        st.pending = null;
+        return false;
+    }
+
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    if (!clientDb) return false;
+
+    const snap = st.pending;
+    st.pending = null;
+    st.inFlight = true;
+
+    try {
+        if (window._EGRESS_CFG.USE_SEPARATE_DRAFT_TABLE) {
+            const { error } = await clientDb
+                .from('exam_drafts')
+                .upsert({
+                    exam_code: st.examCode,
+                    student_id: st.studentId,
+                    draft_data: snap.draft_data,
+                    updated_at: new Date().toISOString()
+                }, { onConflict: 'exam_code,student_id' });
+            if (error) throw error;
+        } else {
+            const updateFields = { draft_data: snap.draft_data };
+            if (snap.progress !== undefined && snap.progress !== null) {
+                updateFields.progress = snap.progress;
+            }
+
+            const { data: updatedRows, error: updErr } = await clientDb
+                .from('exam_results')
+                .update(updateFields)
+                .eq('exam_code', st.examCode)
+                .ilike('student_id', window._escapeSqlLike(st.studentId))
+                .or('is_submitted.is.null,is_submitted.eq.false')
+                .select('student_id');
+            if (updErr) throw updErr;
+
+            if (!updatedRows || updatedRows.length === 0) {
+                const { data: existRow, error: existErr } = await clientDb
+                    .from('exam_results')
+                    .select('is_submitted')
+                    .eq('exam_code', st.examCode)
+                    .ilike('student_id', window._escapeSqlLike(st.studentId))
+                    .limit(1)
+                    .maybeSingle();
+                if (existErr) throw existErr;
+
+                if (existRow?.is_submitted === true) {
+                    st.lastSentHash = snap.hash;
+                    return false;
+                }
+                if (!existRow) {
+                    const { error: insErr } = await clientDb
+                        .from('exam_results')
+                        .upsert({
+                            exam_code: st.examCode,
+                            student_id: st.studentId,
+                            ...updateFields
+                        }, { onConflict: 'exam_code,student_id' });
+                    if (insErr) throw insErr;
+                }
+            }
+        }
+
+        st.lastSentHash = snap.hash;
+        st.lastSentAt = Date.now();
+        return true;
+    } catch (err) {
+        console.warn('Lỗi đồng bộ nháp:', err?.message || err);
+        if (!st.pending) st.pending = snap;
+        return false;
+    } finally {
+        st.inFlight = false;
+        if (st.pending && st.pending.hash !== st.lastSentHash && !st.timer) {
+            const interval = Number(window._EGRESS_CFG.DRAFT_SYNC_INTERVAL_MS) || 25000;
+            st.timer = setTimeout(() => {
+                st.timer = null;
+                window.flush_exam_draft(st.examCode, st.studentId).catch(() => {});
+            }, interval);
+        }
+    }
+};
+
+// Tự đẩy nốt bản nháp mới nhất khi SV ẩn tab / sắp chuyển trang (gọi 1 lần)
+window.bind_draft_flush_listeners = function(examCode, studentId) {
+    if (window._draftFlushBound) window.unbind_draft_flush_listeners();
+    const handler = () => {
+        if (document.visibilityState === 'hidden') {
+            window.flush_exam_draft(examCode, studentId).catch(() => {});
+        }
+    };
+    const pageHideHandler = () => {
+        window.flush_exam_draft(examCode, studentId).catch(() => {});
+    };
+    window._draftFlushHandler = handler;
+    window._draftPageHideHandler = pageHideHandler;
+    window._draftFlushBound = true;
+    document.addEventListener('visibilitychange', handler);
+    window.addEventListener('pagehide', pageHideHandler);
+};
+
+window.unbind_draft_flush_listeners = function() {
+    if (window._draftFlushHandler) {
+        document.removeEventListener('visibilitychange', window._draftFlushHandler);
+        window._draftFlushHandler = null;
+    }
+    if (window._draftPageHideHandler) {
+        window.removeEventListener('pagehide', window._draftPageHideHandler);
+        window._draftPageHideHandler = null;
+    }
+    window._draftFlushBound = false;
+    Object.values(window._draftSyncState || {}).forEach(st => {
+        if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+    });
+};
+
+window.cleanup_exam_broadcast_channel = function() {
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    if (window._examBroadcastChannel && clientDb?.removeChannel) {
+        try { clientDb.removeChannel(window._examBroadcastChannel); } catch (_) {}
+    }
+    window._examBroadcastChannel = null;
+    window._examBroadcastExam = null;
+    window._examBroadcastSubPromise = null;
+};
+
+// Kênh tín hiệu nhẹ (Broadcast) thay cho postgres_changes trên exam_results
+window.broadcast_exam_signal = async function(examCode, eventName, payload) {
+    const cleanExam = String(examCode || '').trim();
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    if (!cleanExam || !clientDb) return false;
+
+    if (!window._examBroadcastChannel || window._examBroadcastExam !== cleanExam) {
+        window.cleanup_exam_broadcast_channel();
+        const ch = clientDb.channel(`exam_sig_${cleanExam}`);
+        window._examBroadcastChannel = ch;
+        window._examBroadcastExam = cleanExam;
+        window._examBroadcastSubPromise = new Promise((resolve) => {
+            let settled = false;
+            const done = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+            const timer = setTimeout(() => done(false), 3000);
+            ch.subscribe((status) => {
+                if (status === 'SUBSCRIBED') {
+                    clearTimeout(timer);
+                    done(true);
+                } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                    clearTimeout(timer);
+                    done(false);
+                }
+            });
+        });
+    }
+
+    await window._examBroadcastSubPromise;
+    if (!window._examBroadcastChannel) return false;
+
+    try {
+        const res = await window._examBroadcastChannel.send({
+            type: 'broadcast',
+            event: eventName,
+            payload: payload || {}
+        });
+        return res === 'ok';
+    } catch (err) {
+        console.warn('Lỗi gửi broadcast:', err?.message || err);
+        return false;
+    }
+};
+
+// =========================================================================
+// 🧠 TỐI ƯU EGRESS #2: CACHE QUESTIONS BẰNG INDEXEDDB (TTL 12 GIỜ) + ĐẾM TYPE
+// =========================================================================
+window._questionsMemCache = window._questionsMemCache || {};
+window._qCacheInflight = window._qCacheInflight || {};
+window._Q_CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 giờ (0 byte Egress khi mở lại môn)
+window._Q_DB_NAME = 'dphai_qcache_v1';
+window._Q_STORE_NAME = 'subjects';
+
+window._openQuestionsCacheDB = function() {
+    if (window._qCacheDbPromise) return window._qCacheDbPromise;
+    window._qCacheDbPromise = new Promise((resolve) => {
+        if (!('indexedDB' in window)) return resolve(null);
+        try {
+            const req = indexedDB.open(window._Q_DB_NAME, 1);
+            req.onupgradeneeded = (e) => {
+                const idb = e.target.result;
+                if (!idb.objectStoreNames.contains(window._Q_STORE_NAME)) {
+                    idb.createObjectStore(window._Q_STORE_NAME, { keyPath: 'subject_key' });
+                }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+        } catch {
+            resolve(null);
+        }
+    });
+    return window._qCacheDbPromise;
+};
+
+window._readSubjectCache = async function(subjectKey) {
+    const mem = window._questionsMemCache[subjectKey];
+    if (mem && Date.now() - mem.saved_at < window._Q_CACHE_TTL_MS) return mem.rows;
+
+    const idb = await window._openQuestionsCacheDB();
+    if (!idb) return null;
+    return new Promise((resolve) => {
+        try {
+            const tx = idb.transaction(window._Q_STORE_NAME, 'readonly');
+            const req = tx.objectStore(window._Q_STORE_NAME).get(subjectKey);
+            req.onsuccess = () => {
+                const rec = req.result;
+                if (rec && Array.isArray(rec.rows) && Date.now() - rec.saved_at < window._Q_CACHE_TTL_MS) {
+                    window._questionsMemCache[subjectKey] = rec;
+                    return resolve(rec.rows);
+                }
+                resolve(null);
+            };
+            req.onerror = () => resolve(null);
+        } catch {
+            resolve(null);
+        }
+    });
+};
+
+window._writeSubjectCache = async function(subjectKey, rows) {
+    const rec = { subject_key: subjectKey, rows, saved_at: Date.now() };
+    window._questionsMemCache[subjectKey] = rec;
+    const idb = await window._openQuestionsCacheDB();
+    if (!idb) return;
+    try {
+        const tx = idb.transaction(window._Q_STORE_NAME, 'readwrite');
+        tx.objectStore(window._Q_STORE_NAME).put(rec);
+    } catch (e) {
+        console.warn('Bỏ qua ghi IndexedDB cache:', e);
+    }
+};
+
+// Gọi hàm này mỗi khi Admin Thêm / Sửa / Xóa câu hỏi (hoặc truyền bỏ trống để xóa hết cache)
+window.clear_questions_cache = async function(subjectKey) {
+    if (subjectKey) {
+        delete window._questionsMemCache[subjectKey];
+    } else {
+        window._questionsMemCache = {};
+    }
+    const idb = await window._openQuestionsCacheDB();
+    if (!idb) return;
+    try {
+        const tx = idb.transaction(window._Q_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(window._Q_STORE_NAME);
+        if (subjectKey) store.delete(subjectKey);
+        else store.clear();
+    } catch {}
+};
+
+// Thay mọi chỗ .from('questions').select('*').eq('subject_key', subjectKey)
+window.fetch_questions_cached = async function(subjectKey, forceRefresh) {
+    const key = String(subjectKey || '').trim();
+    if (!key) return [];
+
+    if (!forceRefresh) {
+        const cached = await window._readSubjectCache(key);
+        if (cached) return cached;
+    }
+
+    // Chống bắn trùng nhiều request song song cho cùng 1 môn
+    if (window._qCacheInflight[key]) return window._qCacheInflight[key];
+
+    const job = (async () => {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        if (!clientDb) throw new Error('Chưa kết nối được Supabase.');
+        const pageSize = 1000;
+        let from = 0;
+        let allRows = [];
+
+        while (true) {
+            // Nên đổi '*' thành đúng các cột UI thực dùng (bỏ cột thừa/log nội bộ) sau khi đối chiếu schema
+            const { data, error } = await clientDb
+                .from('questions')
+                .select('*')
+                .eq('subject_key', key)
+                .order('id', { ascending: true })
+                .range(from, from + pageSize - 1);
+            if (error) throw error;
+            if (!data || data.length === 0) break;
+            allRows = allRows.concat(data);
+            if (data.length < pageSize) break;
+            from += pageSize;
+        }
+
+        await window._writeSubjectCache(key, allRows);
+        return allRows;
+    })().finally(() => {
+        delete window._qCacheInflight[key];
+    });
+
+    window._qCacheInflight[key] = job;
+    return job;
+};
+
+// Thay mọi chỗ .from('questions').select('type').eq('subject_key', subjectKey)
+window.fetch_question_type_counts = async function(subjectKey) {
+    const key = String(subjectKey || '').trim();
+    if (!key) return {};
+
+    const cached = await window._readSubjectCache(key);
+    if (cached) {
+        const map = {};
+        cached.forEach(q => {
+            const t = String(q.type || 'unknown');
+            map[t] = (map[t] || 0) + 1;
+        });
+        return map;
+    }
+
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    if (!clientDb) return {};
+
+    const { data, error } = await clientDb.rpc('get_question_type_counts', { p_subject_key: key });
+    if (!error) {
+        const map = {};
+        (data || []).forEach(r => { map[String(r.type || 'unknown')] = Number(r.total) || 0; });
+        return map;
+    }
+
+    const msg = String(error.message || '').toLowerCase();
+    const missingRpc = error.code === 'PGRST202' || error.code === '42883' || msg.includes('get_question_type_counts');
+    if (!missingRpc) throw error;
+
+    console.warn('Chưa có RPC get_question_type_counts trên Supabase, tạm đếm phân trang.');
+    const map = {};
+    const pageSize = 1000;
+    let from = 0;
+    while (true) {
+        const { data: rows, error: qErr } = await clientDb
+            .from('questions')
+            .select('type')
+            .eq('subject_key', key)
+            .range(from, from + pageSize - 1);
+        if (qErr) throw qErr;
+        if (!rows || rows.length === 0) break;
+        rows.forEach(q => {
+            const t = String(q.type || 'unknown');
+            map[t] = (map[t] || 0) + 1;
+        });
+        if (rows.length < pageSize) break;
+        from += pageSize;
+    }
+    return map;
+};
+
+// =========================================================================
+// 🎁 TỐI ƯU EGRESS #3: TẮT ĐỌC LẶP USERS TRONG HÀM QUÀ & CACHE RAM 10 PHÚT
+// =========================================================================
+window.load_troubleshoot_student_gifts = function() {
+    window.troubleshoot_gift_map = window.troubleshoot_gift_map || {};
+    const users = window.current_troubleshoot_users || [];
+    users.forEach(u => {
+        const uid = String(u.rawId || u.id || '').trim().toLowerCase();
+        if (!uid) return;
+        const inv = parseInt(u.inventory ?? u.gift_count ?? 0, 10);
+        window.troubleshoot_gift_map[uid] = isNaN(inv) ? 0 : inv;
+    });
+    window._lastFetchedGiftExam = window.current_troubleshoot_exam || 'DEFAULT';
+    return Promise.resolve(window.troubleshoot_gift_map);
+};
+
+window._usersCache = null;
+window._usersCacheAt = 0;
+window._usersCacheInflight = null;
+
+window.clear_users_cache = function() {
+    window._usersCache = null;
+    window._usersCacheAt = 0;
+};
+
+window.fetch_users_cached = async function(forceRefresh, ttlMs) {
+    const maxAge = ttlMs || 10 * 60 * 1000;
+    if (!forceRefresh && window._usersCache && Date.now() - window._usersCacheAt < maxAge) {
+        return window._usersCache;
+    }
+    if (window._usersCacheInflight) return window._usersCacheInflight;
+
+    const job = (async () => {
+        const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+        if (!clientDb) return window._usersCache || [];
+
+        const pageSize = 1000;
+        let from = 0;
+        let allRows = [];
+
+        while (true) {
+            const { data, error } = await clientDb
+                .from('users')
+                .select('student_id, full_name, role, class_code, inventory, study_status, study_note')
+                .order('student_id', { ascending: true })
+                .range(from, from + pageSize - 1);
+            if (error) throw error;
+            if (!data || data.length === 0) break;
+            allRows = allRows.concat(data);
+            if (data.length < pageSize) break;
+            from += pageSize;
+        }
+
+        window._usersCache = allRows;
+        window._usersCacheAt = Date.now();
+        return allRows;
+    })().finally(() => {
+        window._usersCacheInflight = null;
+    });
+
+    window._usersCacheInflight = job;
+    return job;
+};
+
+// =========================================================================
+// 📡 TỐI ƯU EGRESS #4: GỘP POLL MÁY THÍ SINH (GIẢM ~75-85% REQUEST & LOG)
+// =========================================================================
+window._stuMonState = null;
+
+window.stop_student_exam_monitor = function() {
+    if (!window._stuMonState) return;
+    window._stuMonState.alive = false;
+    if (window._stuMonState.timer) clearTimeout(window._stuMonState.timer);
+    if (window._stuMonState.visHandler) {
+        document.removeEventListener('visibilitychange', window._stuMonState.visHandler);
+    }
+    window._stuMonState = null;
+};
+
+/**
+ * callbacks: { onSubmitted(row), onAbsent(row), onLocked(row), onExamClosed(examRow) }
+ */
+window.start_student_exam_monitor = function(examCode, studentId, callbacks) {
+    window.stop_student_exam_monitor();
+
+    const cleanExam = String(examCode || '').trim();
+    const cleanSid = String(studentId || '').trim();
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    if (!cleanExam || !cleanSid || !clientDb) return;
+
+    const cb = callbacks || {};
+    const escLike = window._escapeSqlLike || ((v) => String(v || '').replace(/[\\%_]/g, '\\$&'));
+    const BASE_INTERVAL_MS = 18000;
+    const state = { alive: true, timer: null, tick: 0, inFlight: false, visHandler: null };
+    window._stuMonState = state;
+
+    const runCheck = async () => {
+        if (!state.alive || state.inFlight) return;
+        if (document.visibilityState === 'hidden') return;
+
+        state.inFlight = true;
+        state.tick++;
+
+        try {
+            const { data: resRow, error: resErr } = await clientDb
+                .from('exam_results')
+                .select('is_submitted, score, client_status, is_absent, is_locked')
+                .eq('exam_code', cleanExam)
+                .ilike('student_id', escLike(cleanSid))
+                .limit(1)
+                .maybeSingle();
+
+            if (!state.alive) return;
+            if (!resErr && resRow) {
+                if (resRow.is_absent === true) {
+                    window.stop_student_exam_monitor();
+                    if (typeof cb.onAbsent === 'function') cb.onAbsent(resRow);
+                    return;
+                }
+                if (resRow.is_locked === true) {
+                    window.stop_student_exam_monitor();
+                    if (typeof cb.onLocked === 'function') cb.onLocked(resRow);
+                    return;
+                }
+                if (resRow.is_submitted === true) {
+                    window.stop_student_exam_monitor();
+                    if (typeof cb.onSubmitted === 'function') cb.onSubmitted(resRow);
+                    return;
+                }
+            }
+
+            if (state.tick === 1 || state.tick % 2 === 0) {
+                const { data: exRow, error: exErr } = await clientDb
+                    .from('online_exams')
+                    .select('status')
+                    .eq('exam_code', cleanExam)
+                    .maybeSingle();
+
+                if (!state.alive) return;
+                if (!exErr && exRow) {
+                    const stText = String(exRow.status || '').toLowerCase();
+                    if (stText === 'closed' || stText === 'ended' || stText === 'paused') {
+                        window.stop_student_exam_monitor();
+                        if (typeof cb.onExamClosed === 'function') cb.onExamClosed(exRow);
+                        return;
+                    }
+                }
+            }
+        } catch (err) {
+            console.warn('Lỗi kiểm tra trạng thái thi:', err?.message || err);
+        } finally {
+            state.inFlight = false;
+        }
+    };
+
+    const scheduleNext = (delayMs) => {
+        if (!state.alive) return;
+        state.timer = setTimeout(async () => {
+            await runCheck();
+            scheduleNext(BASE_INTERVAL_MS + Math.floor(Math.random() * 3000));
+        }, delayMs);
+    };
+
+    state.visHandler = () => {
+        if (state.alive && document.visibilityState === 'visible') {
+            runCheck();
+        }
+    };
+    document.addEventListener('visibilitychange', state.visHandler);
+
+    scheduleNext(1000 + Math.floor(Math.random() * 3000));
+};
+
+// Danh sách cột nhẹ cho exam_results (không kéo 12 KB draft_data)
+window._EXAM_RESULT_LIGHT_COLS = 'exam_code, student_id, score, is_submitted, is_absent, is_locked, client_status, offense_count, away_time, screenshot_count, progress, submitted_at';
+
+// Chỉ kéo draft_data của ĐÚNG 1 sinh viên khi bấm "Thu nháp" hoặc "Xem bài làm"
+window.fetch_single_student_draft = async function(examCode, studentId) {
+    const clientDb = typeof db !== 'undefined' ? db : window._supabase;
+    const cleanExam = String(examCode || '').trim();
+    const cleanSid = String(studentId || '').trim();
+    if (!clientDb || !cleanExam || !cleanSid) return null;
+
+    const escLike = window._escapeSqlLike || ((v) => String(v || '').replace(/[\\%_]/g, '\\$&'));
+
+    if (window._EGRESS_CFG && window._EGRESS_CFG.USE_SEPARATE_DRAFT_TABLE) {
+        const { data, error } = await clientDb
+            .from('exam_drafts')
+            .select('draft_data')
+            .eq('exam_code', cleanExam)
+            .ilike('student_id', escLike(cleanSid))
+            .limit(1)
+            .maybeSingle();
+        if (!error && data && data.draft_data != null) return data.draft_data;
+    }
+
+    const { data, error } = await clientDb
+        .from('exam_results')
+        .select('draft_data')
+        .eq('exam_code', cleanExam)
+        .ilike('student_id', escLike(cleanSid))
+        .limit(1)
+        .maybeSingle();
+    if (error) throw error;
+    return data ? data.draft_data : null;
+};
